@@ -1,3 +1,41 @@
-checkpoints/
-.vscode
+# Agent working notes (never commit)
+agent-notes/
+
+# Python environment and tooling
+.venv/
+__pycache__/
 *.pyc
+.pytest_cache/
+*.egg-info/
+.ipynb_checkpoints/
+.vscode
+
+# Large or third-party raw data, kept locally only (see docs/development-environment.md)
+data/SourceHanSans/
+data/SourceHanSans.zip
+data/Unihan/
+data/Unihan.zip
+data/*.p
+
+# Unihan extracts regenerated locally (see data/README.md)
+data/mandarin.csv
+data/mandarin-primary.csv
+data/rs-unicode.csv
+data/rs-unicode-primary.csv
+
+# Generated caches, model weights and run outputs
+data/cache/
+data/processed/
+data/external/
+checkpoints/
+outputs/
+runs/
+
+# Remote sync metadata and personal host configuration
+.sync/
+/.sdmd-remote.toml
+
+# 2021 temporary work files, kept locally only
+/Untitled-1.ipynb
+/morph.gif
+/data/pinyin_syllables.txt
