@@ -1,0 +1,269 @@
+"""Structured syllable embeddings and open-vocabulary scoring heads."""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Sequence
+
+import torch
+import torch.nn.functional as F
+from torch import Tensor, nn
+
+from sdmd.types import SyllableInventorySpec
+
+
+def feature_marginals(probabilities: Tensor, feature_ids: Tensor, cardinality: int) -> Tensor:
+    """Sum syllable probabilities by feature, e.g. by rime for readability."""
+    if probabilities.ndim != 2 or feature_ids.shape != (probabilities.shape[1],):
+        raise ValueError("expected probabilities (B, S) and feature IDs (S,)")
+    indices = feature_ids.to(device=probabilities.device, dtype=torch.long)
+    mass = probabilities.new_zeros((len(probabilities), cardinality))
+    return mass.scatter_add_(1, indices.expand_as(probabilities), probabilities)
+
+
+def normalised_entropy(probabilities: Tensor) -> Tensor:
+    """Return H(p) / log(K) along the final axis, including zero-mass bins."""
+    k = probabilities.shape[-1]
+    if k <= 1:
+        return probabilities.new_zeros(probabilities.shape[:-1])
+    p = probabilities.float()
+    return -(p * p.clamp_min(1e-30).log()).sum(dim=-1) / math.log(k)
+
+
+class SyllableInventoryEmbedder(nn.Module):
+    """Compose phonological feature embeddings with a learned syllable residual."""
+
+    def __init__(
+        self,
+        num_syllables: int,
+        feature_cardinalities: Sequence[int],
+        dim: int = 256,
+        residual_dropout: float = 0.2,
+        residual_drop_prob: float = 0.0,
+        feature_table: Tensor | None = None,
+    ) -> None:
+        super().__init__()
+        if num_syllables < 0:
+            raise ValueError("num_syllables cannot be negative")
+        if not feature_cardinalities or any(cardinality < 1 for cardinality in feature_cardinalities):
+            raise ValueError("feature_cardinalities must contain positive sizes")
+        if dim < 1:
+            raise ValueError("dim must be positive")
+        if not 0 <= residual_dropout < 1 or not 0 <= residual_drop_prob <= 1:
+            raise ValueError("residual_dropout must be in [0, 1) and residual_drop_prob in [0, 1]")
+        self.num_syllables = num_syllables
+        self.feature_cardinalities = tuple(int(c) for c in feature_cardinalities)
+        self.dim = dim
+        self.residual_drop_prob = float(residual_drop_prob)
+        self.feature_embeddings = nn.ModuleList(
+            nn.Embedding(cardinality, dim) for cardinality in self.feature_cardinalities
+        )
+        self.E_syll = nn.Embedding(num_syllables, dim) if num_syllables else None
+        self.residual_dropout = nn.Dropout(residual_dropout)
+        self.norm = nn.LayerNorm(dim)
+        if feature_table is not None:
+            self.set_feature_table(feature_table)
+        else:
+            self.register_buffer("feature_table", None, persistent=False)
+
+    @classmethod
+    def from_inventory(
+        cls,
+        inventory: SyllableInventorySpec,
+        *,
+        dim: int = 256,
+        residual_dropout: float = 0.2,
+        residual_drop_prob: float = 0.0,
+    ) -> SyllableInventoryEmbedder:
+        return cls(
+            len(inventory.syllables),
+            inventory.feature_cardinalities,
+            dim=dim,
+            residual_dropout=residual_dropout,
+            residual_drop_prob=residual_drop_prob,
+            feature_table=inventory.feature_table,
+        )
+
+    def set_feature_table(self, feature_table: Tensor) -> None:
+        if feature_table.dtype != torch.int64:
+            raise TypeError("feature_table must have dtype torch.int64")
+        if tuple(feature_table.shape) != (self.num_syllables, len(self.feature_cardinalities)):
+            raise ValueError("feature_table shape does not match the inventory")
+        if feature_table.numel():
+            for column, cardinality in enumerate(self.feature_cardinalities):
+                if bool((feature_table[:, column] < 0).any()) or bool(
+                    (feature_table[:, column] >= cardinality).any()
+                ):
+                    raise ValueError(f"feature index in column {column} is out of range")
+        self.register_buffer("feature_table", feature_table.detach().clone(), persistent=True)
+
+    def _feature_sum(self, features: Tensor) -> Tensor:
+        if features.shape[-1] != len(self.feature_embeddings):
+            raise ValueError(f"feature tuples must end with {len(self.feature_embeddings)} values")
+        device = self.feature_embeddings[0].weight.device
+        features = features.to(device=device, dtype=torch.long)
+        result = None
+        for column, embedding in enumerate(self.feature_embeddings):
+            indices = features[..., column]
+            value = embedding(indices)
+            result = value if result is None else result + value
+        assert result is not None
+        return result
+
+    def _add_residual(self, composed: Tensor, indices: Tensor | None, known_mask: Tensor | None = None) -> Tensor:
+        if self.E_syll is None or indices is None:
+            return composed
+        indices = indices.to(device=self.E_syll.weight.device, dtype=torch.long)
+        residual = self.residual_dropout(self.E_syll(indices))
+        if self.training and self.residual_drop_prob:
+            keep = torch.rand((*indices.shape, 1), device=residual.device) >= self.residual_drop_prob
+            residual = residual * keep
+        if known_mask is not None:
+            residual = residual * known_mask.to(device=residual.device, dtype=residual.dtype).unsqueeze(-1)
+        return composed + residual
+
+    def forward(self, feature_table: Tensor | None = None) -> Tensor:
+        """Return embeddings for all inventory entries in table order."""
+        table = feature_table if feature_table is not None else self.feature_table
+        if table is None:
+            raise ValueError("provide a feature_table at construction or call time")
+        table = table.to(device=self.feature_embeddings[0].weight.device, dtype=torch.long)
+        if table.shape != (self.num_syllables, len(self.feature_embeddings)):
+            raise ValueError("feature_table shape does not match the inventory")
+        composed = self._feature_sum(table)
+        indices = torch.arange(self.num_syllables, device=composed.device)
+        composed = self._add_residual(composed, indices)
+        return self.norm(composed)
+
+    def embed_from_features(
+        self,
+        feature_tuple: Sequence[int] | Tensor,
+        *,
+        syllable_indices: Tensor | None = None,
+        known_mask: Tensor | None = None,
+    ) -> Tensor:
+        """Embed arbitrary feature tuples; unknown syllables have zero residual.
+
+        ``syllable_indices`` may identify inventory members. When omitted, or
+        where ``known_mask`` is false, the per-syllable residual is zero.
+        """
+        features = torch.as_tensor(feature_tuple, dtype=torch.long)
+        if features.ndim == 1:
+            features = features.unsqueeze(0)
+            squeeze = True
+        else:
+            squeeze = False
+        composed = self._feature_sum(features)
+        if syllable_indices is not None:
+            indices = torch.as_tensor(syllable_indices, device=composed.device, dtype=torch.long)
+            if indices.shape != composed.shape[:-1]:
+                raise ValueError("syllable_indices must match the feature tuple batch dimensions")
+            if known_mask is not None:
+                if known_mask.shape != indices.shape:
+                    raise ValueError("known_mask and syllable_indices must have the same shape")
+                indices = indices.masked_fill(~known_mask.to(device=indices.device, dtype=torch.bool), 0)
+            composed = self._add_residual(composed, indices, known_mask)
+        elif known_mask is not None:
+            raise ValueError("known_mask requires syllable_indices")
+        embedded = self.norm(composed)
+        return embedded.squeeze(0) if squeeze else embedded
+
+    @property
+    def residual_penalty(self) -> Tensor:
+        """Mean squared residual, suitable for the specified 1e-2 decay."""
+        if self.E_syll is None:
+            return self.norm.weight.new_zeros(())
+        return self.E_syll.weight.square().mean()
+
+
+class StructuredSyllableHead(nn.Module):
+    """Temperature-scaled cosine scores, marginal loss and open-vocabulary queries."""
+
+    def __init__(
+        self,
+        embedder: SyllableInventoryEmbedder,
+        *,
+        initial_temperature: float = 10.0,
+        max_temperature: float = 50.0,
+    ) -> None:
+        super().__init__()
+        if initial_temperature <= 0 or max_temperature < initial_temperature:
+            raise ValueError("temperature bounds must be positive and ordered")
+        self.embedder = embedder
+        self.log_temperature = nn.Parameter(torch.tensor(math.log(initial_temperature)))
+        self.max_temperature = float(max_temperature)
+
+    @property
+    def temperature(self) -> Tensor:
+        return self.log_temperature.clamp(max=math.log(self.max_temperature)).exp().clamp(max=self.max_temperature)
+
+    def score_embeddings(self, z_phon: Tensor, embeddings: Tensor) -> Tensor:
+        if z_phon.ndim != 2 or z_phon.shape[-1] != self.embedder.dim:
+            raise ValueError(f"z_phon must have shape (B, {self.embedder.dim})")
+        if embeddings.ndim != 2 or embeddings.shape[-1] != self.embedder.dim:
+            raise ValueError(f"embeddings must have shape (K, {self.embedder.dim})")
+        queries = F.normalize(z_phon, dim=-1, eps=1e-8)
+        candidates = F.normalize(embeddings, dim=-1, eps=1e-8)
+        return self.temperature * queries @ candidates.T
+
+    def forward(self, z_phon: Tensor) -> Tensor:
+        return self.score_embeddings(z_phon, self.embedder())
+
+    def score_candidates(self, z_phon: Tensor, feature_tuples: Sequence[Sequence[int]] | Tensor) -> Tensor:
+        features = torch.as_tensor(feature_tuples, dtype=torch.long)
+        if features.ndim == 1:
+            features = features.unsqueeze(0)
+        embeddings = self.embedder.embed_from_features(features)
+        return self.score_embeddings(z_phon, embeddings)
+
+    @staticmethod
+    def marginal_nll(logits: Tensor, targets: Tensor, has_label: Tensor) -> Tensor:
+        """Negative log probability of any attested reading; ignores unlabelled rows."""
+        if logits.ndim != 2 or targets.ndim != 2 or targets.shape[0] != logits.shape[0]:
+            raise ValueError("logits and targets must have shapes (B,K) and (B,R)")
+        if has_label.shape != (logits.shape[0],) or has_label.dtype != torch.bool:
+            raise ValueError("has_label must be a boolean tensor with shape (B,)")
+        targets = targets.to(device=logits.device, dtype=torch.long)
+        has_label = has_label.to(device=logits.device)
+        valid = targets >= 0
+        log_probs = F.log_softmax(logits, dim=-1)
+        safe_targets = targets.clamp_min(0)
+        selected = log_probs.gather(1, safe_targets)
+        # Keep the logsumexp derivative defined even for fully padded rows.
+        selected = selected.masked_fill(~valid, -torch.inf).masked_fill(~has_label[:, None], 0)
+        row_nll = -torch.logsumexp(selected, dim=1).masked_fill(~has_label, 0)
+        return row_nll.sum() / has_label.sum().clamp_min(1)
+
+    @staticmethod
+    def membership_loss(logits: Tensor, targets: Tensor, has_label: Tensor) -> Tensor:
+        """Independent per-syllable BCE against each annotated reading set."""
+        if logits.ndim != 2 or targets.ndim != 2 or targets.shape[0] != logits.shape[0]:
+            raise ValueError("logits and targets must have shapes (B,K) and (B,R)")
+        if has_label.shape != (logits.shape[0],) or has_label.dtype != torch.bool:
+            raise ValueError("has_label must be a boolean tensor with shape (B,)")
+        has_label = has_label.to(device=logits.device)
+        targets = targets.to(device=logits.device, dtype=torch.long)
+        valid = targets >= 0
+        labels = torch.zeros_like(logits)
+        labels.scatter_add_(1, targets.clamp_min(0), valid.to(dtype=logits.dtype))
+        labels.clamp_(max=1.0)
+        per_element = F.binary_cross_entropy_with_logits(logits, labels, reduction="none")
+        per_row = per_element.mean(dim=1)
+        return (per_row * has_label.to(dtype=logits.dtype)).sum() / has_label.sum().clamp_min(1)
+
+    def loss(
+        self,
+        logits: Tensor,
+        targets: Tensor,
+        has_label: Tensor,
+        *,
+        mode: str = "set",
+        residual_weight_decay: float = 1e-2,
+    ) -> Tensor:
+        if mode == "set":
+            data_loss = self.marginal_nll(logits, targets, has_label)
+        elif mode == "membership":
+            data_loss = self.membership_loss(logits, targets, has_label)
+        else:
+            raise ValueError("mode must be 'set' or 'membership'")
+        return data_loss + residual_weight_decay * self.embedder.residual_penalty

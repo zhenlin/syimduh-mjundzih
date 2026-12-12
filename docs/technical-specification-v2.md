@@ -186,11 +186,18 @@ Attested syllables such as `ruá`, `kēi` and `biáng` never appear in a gap lis
 2. **Family tags and keys**:
    - For each codepoint collect every candidate family tag with its source: `mmah:{phonetic char}` (Make Me a Hanzi `etymology.phonetic`, when `data/external/makemeahanzi_dictionary.jsonl` is present), `kPhon:{stem}` for every `kPhonetic` value (`re.match(r'^(\d+)', val)`), `kGSR:{val[:4]}` for every `kGSR` value, and `kFenn:{stem}` for every `kFenn` value except `0`. A cluster's `family_tags` is the union over its members.
    - **Primary key** `family_key`: the first available source in the order mmah, kPhon, kGSR, kFenn (smallest codepoint breaks ties within a source), else `none:{variant_cluster_id}`. The primary key fragments families (the 26 `咼` demonstration characters fall into 14 under `kPhon:700`, 3 under `kPhon:745` and 9 with no key, although `kGSR:0018` links 薖 with 咼), and the transitive closure over all tags merges about 9,100 clusters into one family. Neither is used alone; the quarantine below handles the overlap.
-   - Once CHISE IDS is available, record `ids_components` for each cluster: every component at every decomposition depth (after canonicalisation, §6.1).
+   - Once CHISE IDS is available, record two component sets (after canonicalisation, §6.1). A codepoint's **direct components** are those written in its own IDS alternatives, without expanding the components' own decompositions. A cluster's `ids_components` contains every component at every decomposition depth.
 3. **Split assignment** (`seed = 20261212`, over variant clusters):
    - **Pilot exclusions (`pilot_heldout`)**: clusters listed in `data/processed/pilot_heldout.txt` (the held-out Regime A combinations, §6.3) are excluded from training of every model.
    - **Out-of-family (`val_ood`, `test_ood`)**: 5% and 5% of the family keys with at least 2 clusters, each taken whole.
-   - **Quarantine (`quarantine`)**: every remaining cluster that shares any element of `family_tags` with an out-of-family cluster, or whose `ids_components` contain an out-of-family cluster's Make Me a Hanzi phonetic, is used for neither training nor evaluation. Without quarantine, 83% of out-of-family clusters share a tag with some training cluster; quarantine removes about 7% of clusters (Unihan tags alone). The builder reports the residual overlap: out-of-family clusters whose `ids_components` still occur in training clusters.
+   - **Quarantine (`quarantine`)**: a remaining cluster is used for neither training nor evaluation if any of the following holds:
+     - it shares any element of `family_tags` with an out-of-family cluster (cause `family_tag`);
+     - a member's direct components include an out-of-family cluster's Make Me a Hanzi phonetic, unless Make Me a Hanzi gives that component as the member's own semantic (cause `ids_component`); a positional allograph such as `氵` also exempts its base `水`;
+     - it is the variant cluster of such a phonetic character (cause `phonetic_character`).
+
+     Without quarantine, 83% of out-of-family clusters share a tag with some training cluster. In the provisional build (basic IDS and the dictionary), tags quarantine 10.3% of clusters and the whole rule 15.2%, leaving 65% for training. Matching components at every depth instead quarantined 23.8%, mostly through common semantic components such as `心`, `宀` and `貝`.
+
+     The builder reports the residual exposure: out-of-family clusters whose phonetic still occurs in some training cluster at a greater depth or in the semantic role (373 of 945 in the provisional build). Read out-of-family results with this exposure in mind.
    - **Within-family (`val_in`, `test_in`)**: within each remaining key with $k \ge 3$ clusters, hold out $\lfloor 0.10 k \rfloor$ clusters (or 1 cluster with probability $0.10 k$ when $3 \le k < 10$) for `val_in` and similarly for `test_in`, keeping at least 1 cluster in `train`.
    - **Unannotated (`val_untagged`, `test_untagged`)**: 10% and 10% of clusters with no family tag. They are reported separately and are not described as out-of-family, because many share phonetics with training characters.
    - **Strict out-of-family (`test_strict`)**: whole families from a checked-in, hand-audited list `data/families_audited.csv` (`family_id, phonetic_char, member_codepoints, source, notes`), under the same quarantine rule. It starts small (about 50 families) and grows over time.
@@ -203,7 +210,7 @@ Attested syllables such as `ruá`, `kēi` and `biáng` never appear in a gap lis
    - `cantonese_syll_idxs: list[int32]`, `mc_syll_idxs: list[int32]`, `mc_status: str` (§2.3)
    - `mmah_type: str | null`, `mmah_semantic: str | null`, `mmah_phonetic: str | null`
    - Every task has its own mask in the batch (`*_mask`); partially labelled rows are kept, never dropped.
-5. **Summary (`data/processed/split_summary.json`)**: clusters and codepoints per split; label coverage per task and split; Middle Chinese status counts per split; quarantine size; residual IDS overlap; and the split of every `咼` demonstration character.
+5. **Summary (`data/processed/split_summary.json`)**: clusters and codepoints per split; label coverage per task and split; Middle Chinese status counts per split; quarantine size and causes; residual exposure by phonetic; and the split of every `咼` demonstration character.
 
 ---
 
@@ -233,10 +240,10 @@ Given any `128×128` SDF tensor $\hat{\phi} \in [-1, +1]^{128 \times 128}$:
 4. Emit a single `<path d="..." fill="#111111" fill-rule="evenodd"/>` inside `<svg viewBox="0 0 512 512" xmlns="http://www.w3.org/2000/svg">`. Using `fill-rule="evenodd"` automatically renders interior holes (`口, 日, 田, 缶`) as transparent cutouts regardless of loop winding order.
 
 ### 3.4 Round-trip quality metrics (`sdmd/glyph/metrics.py`, `tools/sdf_roundtrip_report.py`)
-A `128²` round trip keeps mask IoU above 99.4% on dense glyphs but can change topology (enclosed spaces gained in `鬱`, `齉` and `𤧛` in a numerical check), so IoU alone is not an acceptance test.
+Over all 29,868 glyphs of the population, a `128²` round trip keeps the median mask IoU between 99.3% and 99.6% in every stroke band (5th percentile 99.0–99.2%), and the 95th-percentile boundary displacement is 0.25 px. Exact component or enclosed-space counts change in 16% of glyphs, and in 29% of glyphs with 16 or more strokes. Almost all of these changes occur where strokes nearly touch: merged components were separated by at most 1 px at `128²`, a gap the grid cannot sample. Exact counts do not settle as resolution increases: in a 4,000-glyph sample, `512²` and `1024²` renderings of the same font differed in about a fifth of dense glyphs. Typefaces also differ in where strokes touch. Exact topology counts are therefore diagnostic, not an acceptance test.
 - **Metrics on `512²` binary masks**: enclosed-space count (4-connected background components not connected to the border), ink component count (8-connected), ink fraction, and boundary displacement between two masks (symmetric mean and 95th-percentile distance between their boundaries, in `128²` pixel units, from distance transforms).
 - **Round-trip report**: for every glyph in the cache (or a stratified sample during development), compare the original font mask with the mask rasterised from the SVG that §3.3 produces from the `128²` SDF. Report IoU, the fraction of glyphs whose enclosed-space or component counts change, and boundary displacement, stratified by total strokes (1–5, 6–10, 11–15, 16–20, 21+). Inspect the worst cases at display size.
-- **Fallback trigger** (provisional, revisit after the first report): if topology changes in more than 2% of glyphs with 16 or more strokes, evaluate `256²` SDFs or local refinement before generator training.
+- **Resolution**: `128²` SDFs are kept, a decision taken after the first full report. The worst cases look the same as the font at display size. Inspect the worst-case sheet when the font, the SDF parameters or the vectoriser change, rather than gating on exact topology counts.
 - **Calibration**: the same pass records the distributions of ink fraction and component count over real glyphs, which set the curation bounds (§5.2).
 
 ---

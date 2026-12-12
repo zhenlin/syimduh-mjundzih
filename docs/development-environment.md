@@ -66,6 +66,24 @@ Each run directory records `source.json` (commit, dirty flag, untracked files, p
 
 Only one job runs at a time on the single GPU: `run` refuses to start while another `sdmd-` tmux session is active unless `--force` is given. Jobs keep running if the local machine sleeps or disconnects.
 
-## 5. Maintenance
+## 5. Building the v2 datasets
+
+Run `uv run --locked pytest` locally first. The suite uses hand-written fixtures and checks the full Unihan inventory and font population when the local assets are available. It needs no network access.
+
+The following jobs use the GPU host's existing Unihan pickle and TC Regular font. Launch each from the local checkout after the previous job has exited successfully. Check progress with `uv run python -m tools.remote status` and retrieve each report with `uv run python -m tools.remote pull`.
+
+| Step | Command |
+| :--- | :--- |
+| Fetch pinned sources | `uv run python -m tools.remote run fetch -- python -m tools.fetch_external_data --only all` |
+| Render the glyph cache | `uv run python -m tools.remote run sdf-cache -- python -m tools.build_sdf_cache --workers 14` |
+| Compare font and SVG masks | `uv run python -m tools.remote run sdf-report -- python -m tools.sdf_roundtrip_report --workers 4` |
+| Reserve pilot combinations | `uv run python -m tools.remote run pilot-pairs -- python -m tools.select_pilot_pairs --sdf-meta data/cache/sdf_128_shs_tc_regular.meta.json` |
+| Build inventories and splits | `uv run python -m tools.remote run phonology -- python -m tools.build_phonology_dataset --sdf-meta data/cache/sdf_128_shs_tc_regular.meta.json` |
+
+The pilot exclusions must precede split assignment. Review `roundtrip_report.json`, `worst_cases.png` and `split_summary.json` before freezing the splits. The summary distinguishes clusters excluded for a family tag, an IDS component or both. A header-only [audited family list](../data/families_audited.csv) leaves `test_strict` empty. After updating that list, rerun the phonology job.
+
+Once the splits are fixed, pass `--split-table data/processed/characters_v2.parquet --novel-out data/processed/novel_pairs.json` to the pilot job to select new combinations from components observed in training. This mode preserves the original exclusions.
+
+## 6. Maintenance
 
 - The NVIDIA driver on the GPU host is a system package. A distribution upgrade can remove or break it: if `tools/remote.py status` reports `nvidia-smi unavailable`, reinstall the driver, reboot, and check with `uv run python -m tools.remote exec -- python -c "import torch; print(torch.cuda.get_device_name())"`.
