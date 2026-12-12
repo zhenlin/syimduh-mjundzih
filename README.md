@@ -1,0 +1,49 @@
+# syimduh-mjundzih (深度文字)
+
+A deep-learning and computational-phonology project that deliberately invents new Chinese characters: glyphs that are typographically clean and structurally plausible but not in Unicode, each with plausible Sinitic readings (Mandarin, Cantonese and Middle Chinese).
+
+## Approach
+
+- **Glyphs** are represented as `128×128` clamped signed distance fields, generated with rectified flow matching and vectorised to SVG.
+- **Invention is staged.** A controlled pilot first combines known semantic and phonetic components in new ways (Regime A); end-to-end generation of unfamiliar shapes follows (Regime B).
+- **Readings** come from a reader that scores whole syllables over each variety's attested inventory, with spatial slots for the semantic and phonetic components. It must beat simple baselines, and its attention is trusted only after a role-swap test.
+- **Evaluation** keeps character variants and phonetic families apart across splits, so accuracy measures transfer rather than leakage, and generated characters are judged by blinded human review, not by the model's own confidence.
+
+The design and its rationale are in [architecture v2](docs/architecture-v2.md); exact schemas, models and losses are in the [technical specification](docs/technical-specification-v2.md).
+
+## Status
+
+Work in progress. The v2 design is complete and its implementation has started; no v2 model has been trained yet. The code of the 2021 prototype remains in the repository for reference, and the [2021 prototype retrospective](docs/2021-prototype-retrospective.md) explains why it fell short.
+
+## Getting started
+
+The environment is managed with [uv](https://docs.astral.sh/uv/), which also installs the pinned Python version:
+
+```bash
+uv sync
+uv run pytest
+```
+
+Tests that need the local data below are skipped when it is missing.
+
+Third-party data is not included. To reproduce the data pipeline, download:
+
+- the Unicode 13.0.0 Unihan database ([`Unihan.zip`](https://www.unicode.org/Public/13.0.0/ucd/Unihan.zip)), unpacked into `data/Unihan/`, then build the pickle with `uv run python -m tools.convert_unihan -o data/unihan.p data/Unihan/*.txt`;
+- the Source Han Sans fonts, with `cd data && sh setup.sh`.
+
+Further open datasets used by v2 are fetched into the git-ignored `data/external/` by `tools/fetch_external_data.py`. Heavy jobs (SDF caches, training) run on a Linux GPU host; [development environment](docs/development-environment.md) describes the hardware assumptions and the remote workflow.
+
+## Repository layout
+
+| Path | Contents |
+| :--- | :--- |
+| `sdmd/` | Python package: phonology, glyph SDFs, models, evaluation, curation and IDS composition |
+| `tools/` | Command-line tools for data building, training, evaluation and remote runs |
+| `tests/` | Offline `pytest` suite |
+| `data/` | Small Unihan-derived files and configurations ([data README](data/README.md)) |
+| `docs/` | Design documents ([index](docs/README.md)) |
+| `AGENTS.md` | Conventions for coding agents working on the repository |
+
+## Licences
+
+Files derived from Unihan are distributed under the Unicode License v3 ([`data/LICENSE-Unicode.txt`](data/LICENSE-Unicode.txt)). Other datasets keep their own licences and are not redistributed here; see [data licences](docs/technical-specification-v2.md#14-data-licences-and-what-is-checked-in). The project's own code does not have a licence yet.
