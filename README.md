@@ -6,14 +6,16 @@ A deep-learning and computational-phonology project that deliberately invents ne
 
 - **Glyphs** are represented as `128×128` clamped signed distance fields, generated with rectified flow matching and vectorised to SVG.
 - **Invention is staged.** A controlled pilot first combines known semantic and phonetic components in new ways (Regime A); end-to-end generation of unfamiliar shapes (Regime B) follows if the pilot succeeds.
-- **Readings** are ranked over valid whole syllables. Comparing pooled and spatial readers trained on glyphs and readings alone with a structurally supervised reader tests what the annotations contribute.
+- **Readings** are ranked over valid whole syllables. Comparing pooled and spatial readers trained on glyphs and readings alone tests whether spatial processing helps. A reader supervised with component regions is on hold, because those regions come from a different typeface.
 - **Evaluation** is automatic during development. It uses variant and phonetic-family holdouts, balanced component swaps, reconstruction of real compounds and fixed sampling budgets, and only validation data guide reader selection. Novelty is reported against the searched inventory, because a character missing there may still be attested elsewhere. Human judgement of the inventions waits until there is something substantial to show.
 
 See the [v2 architecture](docs/architecture-v2.md) and [technical specification](docs/technical-specification-v2.md) for the active design. The [tentative v3 research programme](docs/research-programme-v3.md) sets out possible follow-up experiments and their resource requirements.
 
 ## Status
 
-The v2 data foundations are built, the dataset splits are frozen, and the first evaluation tools are implemented. No v2 model has been trained yet. The code of the 2021 prototype remains in the repository for reference, and the [2021 prototype retrospective](docs/2021-prototype-retrospective.md) explains why it fell short.
+The automatic dataset splits are frozen. The pooled and spatial readers and validation baselines are implemented. The full reader comparison and generator pilot are still ahead. The strict family test remains unmeasured because the audited family list is empty.
+
+The code of the 2021 prototype remains in the repository for reference. The [2021 prototype retrospective](docs/2021-prototype-retrospective.md) explains why it fell short.
 
 ## Getting started
 

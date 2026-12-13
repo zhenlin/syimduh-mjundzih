@@ -118,18 +118,18 @@ A successful refinement pilot justifies a small Regime B trial without the layou
 
 ## 5. Pillar 3: 2D spatial cross-attention reading predictor
 
-Run three matched Mandarin experiments with the same glyphs, augmentation, syllable inventory, training budget and seed. At inference each model receives only a glyph.
+Three matched Mandarin experiments use the same glyphs, augmentation, syllable inventory, training budget and seed. At inference each model receives only a glyph. The structured reader is disabled for now: its component regions come from Make Me a Hanzi outlines in a Kaiti typeface, which differ in proportion and stroke shape from the Source Han Sans glyphs ([specification §4.2](./technical-specification-v2.md#42-spatial-cross-attention-reading-predictor-sdmdmodelreaderpy)). The minimum comparison therefore has two readers.
 
 | Reader | Training targets | Question |
 | --- | --- | --- |
 | Pooled CNN | Readings only | How far does global pooling suffice? |
 | Spatial slots | Readings only | Does the spatial architecture help without structural targets? |
-| Spatial slots | Readings plus structural targets | How much do annotations and occupancy supervision add? |
+| Spatial slots (disabled) | Readings plus structural targets | How much do annotations and occupancy supervision add? |
 
 The second comparison holds the spatial model fixed. In the reading-only condition the designated reading slot is trained through syllable prediction. The other slot names describe design intentions. The model receives no semantic, radical, stroke, occupancy or localisation loss. Comparing these readers tests learning from glyph–reading associations. General visual pretraining is a [tentative v3 question](./research-programme-v3.md).
 
 1. **Backbone and training regimen**:
-   - A compact ~6M-parameter ConvNeXt-style backbone (stride-4 stem, stages at `32×32` and `16×16`) operating on `128×128` SDFs, retaining a `16×16` spatial feature map, with 2D positional encodings and a small Transformer over the 256 tokens.
+   - A compact ConvNeXt-style backbone (stride-4 stem, stages at `32×32` and `16×16`) operating on `128×128` SDFs, retaining a `16×16` spatial feature map, with 2D positional encodings and a small Transformer over the 256 tokens.
    - Standard initialisation, LayerNorm, AdamW (fused, cosine annealing, `bfloat16` autocast), and no premature rank-rollback check.
 2. **Three competitive slots**: Learned queries $q_{\text{sem}}$ (semantic component), $q_{\text{phon}}$ (phonetic component) and $q_{\text{bg}}$ (background sink) compete for the `16×16` tokens with Slot-Attention normalisation across slots.
    - $z_{\text{phon}}$ feeds the structured syllable scores for each variety.
