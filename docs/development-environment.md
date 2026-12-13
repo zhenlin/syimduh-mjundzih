@@ -108,6 +108,49 @@ Pull the run and check `visual_summary.json`, `visual_pairs.csv` and the contact
 
 Check that only the approved training clusters moved to quarantine and that every within-family evaluation key still has training support. Repeat both the pilot and image audits. Preserve the reviewed command, input hashes, final character table SHA-256 and audit summaries with the split version. A header-only family list leaves strict performance unmeasured.
 
-## 6. Maintenance
+## 6. Training the readers
+
+Keep the split manifest, character table, inventories and matching SDF cache together on the GPU host. The manifest's `split_sha256` is the SHA-256 of `characters_v2.parquet`. Replace `<freeze>` below with the run directory name containing the frozen manifest.
+
+Run each job separately and check its exit code before starting the next one.
+
+```bash
+uv run python -m tools.remote run baselines -- python -m tools.eval_baselines --device cuda \
+  --split-manifest 'runs/<freeze>/g0_manifest.json'
+```
+
+Use the following command for each row in the table, replacing the run name and the two model flags. Keep the same seed, batch size, learning rate and budget across the runs.
+
+```bash
+uv run python -m tools.remote run profile-pooled -- python -m tools.train_reader \
+  --model pooled --supervision reading-only --languages mandarin --reading-loss set \
+  --split-manifest 'runs/<freeze>/g0_manifest.json' --device cuda --profile-steps 50
+```
+
+| Run | Model flags |
+| :--- | :--- |
+| `pooled` | `--model pooled --supervision reading-only` |
+| `slot-reading` | `--model slot --supervision reading-only` |
+
+The structured reader (`--model slot --supervision structured`) is disabled, because its role targets come from a different typeface and do not match the glyphs ([specification §4.2](./technical-specification-v2.md#42-spatial-cross-attention-reading-predictor-sdmdmodelreaderpy)). `tools.train_reader` refuses structured supervision unless `--experimental-structured` is passed. Such an experiment also needs the role targets from `tools.build_localisation_targets`, of which only `data/processed/loc_targets.npz` is used by the optimiser.
+
+Check throughput and peak reserved memory against the 10 GB budget. For full training, remove `--profile-steps 50` and the `profile-` prefix. Each run writes `latest.pt` for resuming and `best_val_in.pt` for comparison. Resume with the same flags and `--resume 'runs/<run>/latest.pt'`. The optional `--reading-loss membership` comparison learns a bias per language.
+
+### Comparing checkpoints
+
+Use the run directory names for the baseline report and the two trained checkpoints. The default comparison covers `val_in` and `val_ood`. Each named reader is also scored on the rows where phonetic copy has support.
+
+```bash
+uv run python -m tools.remote run comparison -- python -m tools.eval_reader \
+  --device cuda --baseline-results 'runs/<baselines>/baselines.json' --compare \
+  'pooled=runs/<pooled>/best_val_in.pt' \
+  'slot-reading=runs/<slot-reading>/best_val_in.pt'
+```
+
+The resulting `validation.json` contains per-split metrics, the primary Mandarin top-five scores used for selection, the selected model, checkpoint paths and SHA-256 hashes, baseline results and inference settings. A null `selected_model` stops the comparison at validation. See [§4.4 of the specification](./technical-specification-v2.md#44-reading-evaluation-and-baselines-sdmdeval-toolseval_baselinespy-toolseval_readerpy) for the decision rule.
+
+After a successful selection, calibrate on `val_in`. Preserve the comparison report with the chosen settings in a non-empty `locked_thresholds` object as the frozen reader manifest. This is distinct from the earlier split manifest. For the single final pass use `tools.eval_reader --final --manifest 'runs/<freeze-reader>/manifest.json'` on the GPU host. This checks the split and all comparison checkpoints before scoring, writes `final.json` and preserves the validation choice. Empty test splits have zero support and null accuracy.
+
+## 7. Maintenance
 
 - The NVIDIA driver on the GPU host is a system package. A distribution upgrade can remove or break it: if `tools/remote.py status` reports `nvidia-smi unavailable`, reinstall the driver, reboot, and check with `uv run python -m tools.remote exec -- python -c "import torch; print(torch.cuda.get_device_name())"`.

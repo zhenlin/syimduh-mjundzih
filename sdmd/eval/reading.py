@@ -12,7 +12,8 @@ from sdmd.model.phonology_head import feature_marginals, normalised_entropy
 
 
 def _topk(logits: Tensor, k: int) -> Tensor:
-    return logits.topk(min(k, logits.shape[-1]), dim=-1).indices
+    # Stable descending sort makes equal scores resolve to inventory order.
+    return torch.argsort(logits, dim=-1, descending=True, stable=True)[:, :min(k, logits.shape[-1])]
 
 
 def _valid_targets(targets: Tensor, has_label: Tensor, n_classes: int) -> tuple[Tensor, Tensor]:
@@ -25,9 +26,17 @@ def _valid_targets(targets: Tensor, has_label: Tensor, n_classes: int) -> tuple[
     return valid, labelled
 
 
-def _hits(predictions: Tensor, targets: Tensor, valid: Tensor) -> Tensor:
+def _hits(
+    predictions: Tensor,
+    targets: Tensor,
+    valid: Tensor,
+    supported: Tensor | None = None,
+) -> Tensor:
     """Whether a prediction row matches any valid target index."""
-    return ((predictions.unsqueeze(-1) == targets.unsqueeze(1)) & valid.unsqueeze(1)).any(dim=-1)
+    hits = ((predictions.unsqueeze(-1) == targets.unsqueeze(1)) & valid.unsqueeze(1)).any(dim=-1)
+    if supported is not None:
+        hits &= supported
+    return hits
 
 
 def _unique_target_mask(targets: Tensor, valid: Tensor) -> Tensor:
@@ -133,12 +142,17 @@ def reading_metrics(
     valid, labelled = _valid_targets(targets, labelled, logits.shape[1])
     primary_valid = labelled & (primary_targets >= 0)
     top = _topk(logits, topk)
-    probs = F.softmax(logits.float(), dim=-1)
-    top1_hits = _hits(top[:, :1], targets, valid)[:, 0]
-    topk_hits = _hits(top, targets, valid).any(dim=1)
+    finite_rows = torch.isfinite(logits).any(dim=1)
+    safe_logits = logits.float().clone()
+    safe_logits[~finite_rows] = 0.0
+    probs = F.softmax(safe_logits, dim=-1)
+    probs[~finite_rows] = 0.0
+    top_supported = torch.isfinite(logits.gather(1, top))
+    top1_hits = _hits(top[:, :1], targets, valid, top_supported[:, :1])[:, 0]
+    topk_hits = _hits(top, targets, valid, top_supported).any(dim=1)
     topk_mass = probs.gather(1, top).sum(dim=1)
-    primary_top1 = top[:, 0] == primary_targets
-    primary_topk = (top == primary_targets[:, None]).any(dim=1)
+    primary_top1 = (top[:, 0] == primary_targets) & top_supported[:, 0]
+    primary_topk = ((top == primary_targets[:, None]) & top_supported).any(dim=1)
 
     result: dict[str, object] = {
         "n": int(labelled.sum()),
@@ -151,7 +165,7 @@ def reading_metrics(
     }
     if labelled.any():
         unique_valid = _unique_target_mask(targets, valid)
-        intersect = _hits(top, targets, unique_valid).sum(dim=1).float()
+        intersect = _hits(top, targets, unique_valid, top_supported).sum(dim=1).float()
         target_count = unique_valid.sum(dim=1).clamp_min(1)
         result[f"set_recall_at_{topk}"] = float((intersect[labelled] / target_count[labelled]).mean())
 

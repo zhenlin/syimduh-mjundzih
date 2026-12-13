@@ -191,6 +191,9 @@ class StructuredSyllableHead(nn.Module):
             raise ValueError("temperature bounds must be positive and ordered")
         self.embedder = embedder
         self.log_temperature = nn.Parameter(torch.tensor(math.log(initial_temperature)))
+        self.membership_bias = nn.Parameter(
+            torch.tensor(-math.log(max(1, embedder.num_syllables)), dtype=torch.float32)
+        )
         self.max_temperature = float(max_temperature)
 
     @property
@@ -216,6 +219,12 @@ class StructuredSyllableHead(nn.Module):
         embeddings = self.embedder.embed_from_features(features)
         return self.score_embeddings(z_phon, embeddings)
 
+    def membership_logits(self, logits: Tensor) -> Tensor:
+        """Apply the learnable prior correction used only by membership BCE."""
+        # Promote before adding: rounding a small learned bias down to bf16 can
+        # erase it, especially as optimisation approaches cancellation.
+        return logits.float() + self.membership_bias.float().to(device=logits.device)
+
     @staticmethod
     def marginal_nll(logits: Tensor, targets: Tensor, has_label: Tensor) -> Tensor:
         """Negative log probability of any attested reading; ignores unlabelled rows."""
@@ -236,7 +245,11 @@ class StructuredSyllableHead(nn.Module):
 
     @staticmethod
     def membership_loss(logits: Tensor, targets: Tensor, has_label: Tensor) -> Tensor:
-        """Independent per-syllable BCE against each annotated reading set."""
+        """Sum independent per-syllable BCE, averaged over labelled rows.
+
+        The supplied logits may already contain a learned membership bias.
+        Labels are float32 and duplicate target indices count as one positive.
+        """
         if logits.ndim != 2 or targets.ndim != 2 or targets.shape[0] != logits.shape[0]:
             raise ValueError("logits and targets must have shapes (B,K) and (B,R)")
         if has_label.shape != (logits.shape[0],) or has_label.dtype != torch.bool:
@@ -244,12 +257,14 @@ class StructuredSyllableHead(nn.Module):
         has_label = has_label.to(device=logits.device)
         targets = targets.to(device=logits.device, dtype=torch.long)
         valid = targets >= 0
-        labels = torch.zeros_like(logits)
-        labels.scatter_add_(1, targets.clamp_min(0), valid.to(dtype=logits.dtype))
+        scores = logits.float()
+        labels = torch.zeros_like(scores)
+        labels.scatter_add_(1, targets.clamp_min(0), valid.to(dtype=torch.float32))
         labels.clamp_(max=1.0)
-        per_element = F.binary_cross_entropy_with_logits(logits, labels, reduction="none")
-        per_row = per_element.mean(dim=1)
-        return (per_row * has_label.to(dtype=logits.dtype)).sum() / has_label.sum().clamp_min(1)
+        per_element = F.binary_cross_entropy_with_logits(scores, labels, reduction="none")
+        per_row = per_element.sum(dim=1)
+        mask = has_label.to(dtype=torch.float32)
+        return (per_row * mask).sum() / mask.sum().clamp_min(1)
 
     def loss(
         self,
@@ -263,7 +278,7 @@ class StructuredSyllableHead(nn.Module):
         if mode == "set":
             data_loss = self.marginal_nll(logits, targets, has_label)
         elif mode == "membership":
-            data_loss = self.membership_loss(logits, targets, has_label)
+            data_loss = self.membership_loss(self.membership_logits(logits), targets, has_label)
         else:
             raise ValueError("mode must be 'set' or 'membership'")
         return data_loss + residual_weight_decay * self.embedder.residual_penalty

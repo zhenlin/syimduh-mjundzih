@@ -117,3 +117,22 @@ def test_metrics_validate_shapes() -> None:
         assert "feature_table" in str(error)
     else:
         raise AssertionError("inconsistent feature names should fail")
+
+
+def test_stable_ties_and_zero_support_fillers_do_not_count_as_hits():
+    logits = torch.tensor([[1.0, 1.0, -torch.inf, -torch.inf]])
+    unsupported = reading_metrics(
+        logits, torch.tensor([[3]]), torch.tensor([3]), torch.tensor([True]),
+        FEATURES, NAMES, topk=4,
+    )
+    assert unsupported["primary_top1"] == 0.0
+    assert unsupported["primary_top4"] == 0.0
+    assert unsupported["any_attested_top1"] == 0.0
+    assert unsupported["any_attested_top4"] == 0.0
+    assert unsupported["set_recall_at_4"] == 0.0
+
+    supported = reading_metrics(
+        logits, torch.tensor([[0]]), torch.tensor([0]), torch.tensor([True]),
+        FEATURES, NAMES, topk=1,
+    )
+    assert supported["primary_top1"] == 1.0

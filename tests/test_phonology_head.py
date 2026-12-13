@@ -92,6 +92,87 @@ def test_temperature_is_learnable_and_clamped(embedder: SyllableInventoryEmbedde
     assert float(head.temperature.detach()) == 50.0
 
 
+def test_membership_bias_is_initialised_and_applied_only_to_membership(embedder):
+    head = StructuredSyllableHead(embedder)
+    assert math.isclose(float(head.membership_bias.detach()), -math.log(4), rel_tol=1e-6)
+    logits = torch.tensor([[0.5, -0.5, 0.25, 1.0]])
+    torch.testing.assert_close(head.membership_logits(logits), logits - math.log(4))
+    targets = torch.tensor([[1, -1]])
+    labelled = torch.tensor([True])
+    static = StructuredSyllableHead.membership_loss(logits, targets, labelled)
+    biased = StructuredSyllableHead.membership_loss(head.membership_logits(logits), targets, labelled)
+    actual = head.loss(logits, targets, labelled, mode="membership", residual_weight_decay=0.0)
+    torch.testing.assert_close(actual, biased)
+    assert not torch.allclose(actual, static)
+    torch.testing.assert_close(head(logits.new_ones((1, 16))), head.score_embeddings(logits.new_ones((1, 16)), embedder()))
+    torch.testing.assert_close(head.score_candidates(logits.new_ones((1, 16)), embedder.feature_table), head(logits.new_ones((1, 16))))
+
+
+def test_membership_loss_sums_syllables_deduplicates_and_uses_float32_masks():
+    logits = torch.tensor([[0.2, -0.4, 0.7], [2.0, 1.0, -1.0]], dtype=torch.float16, requires_grad=True)
+    targets = torch.tensor([[1, 1, 2, -1], [0, -1, -1, -1]])
+    has_label = torch.tensor([True, False])
+    loss = StructuredSyllableHead.membership_loss(logits, targets, has_label)
+    expected_labels = torch.tensor([[0.0, 1.0, 1.0], [0.0, 0.0, 0.0]])
+    expected = torch.nn.functional.binary_cross_entropy_with_logits(
+        logits.float(), expected_labels, reduction="none"
+    ).sum(dim=1)[0]
+    torch.testing.assert_close(loss, expected)
+    loss.backward()
+    assert logits.grad is not None and torch.isfinite(logits.grad).all()
+
+
+def test_membership_bias_gets_masked_gradients_and_roundtrips_state_dict(embedder):
+    head = StructuredSyllableHead(embedder)
+    logits = torch.randn(3, 4, requires_grad=True)
+    targets = torch.tensor([[0, 1], [-1, -1], [2, -1]])
+    labelled = torch.tensor([True, False, False])
+    loss = head.loss(logits, targets, labelled, mode="membership", residual_weight_decay=0.0)
+    loss.backward()
+    assert head.membership_bias.grad is not None
+    assert torch.isfinite(head.membership_bias.grad)
+    assert head.membership_bias.grad.abs() > 0
+
+    empty = StructuredSyllableHead.membership_loss(
+        logits.detach(), torch.full_like(targets, -1), torch.zeros(3, dtype=torch.bool)
+    )
+    assert empty.dtype == torch.float32 and empty.item() == 0.0
+
+    restored = StructuredSyllableHead(SyllableInventoryEmbedder(
+        4, (2, 2), dim=16, residual_dropout=0.0, feature_table=embedder.feature_table
+    ))
+    restored.load_state_dict(head.state_dict())
+    torch.testing.assert_close(restored.membership_bias, head.membership_bias)
+
+
+def test_large_inventory_positive_gradient_and_bias_float32_precision():
+    embedder = SyllableInventoryEmbedder(100, (1,), dim=4, residual_dropout=0.0)
+    head = StructuredSyllableHead(embedder)
+    logits = torch.zeros((1, 100), requires_grad=True)
+    targets = torch.tensor([[7]])
+    labelled = torch.tensor([True])
+    membership = head.loss(logits, targets, labelled, mode="membership", residual_weight_decay=0.0)
+    membership.backward()
+    assert logits.grad[0, 7] < -0.9  # Positive BCE gradient is not diluted by K.
+
+    head.zero_grad(set_to_none=True)
+    set_logits = torch.zeros((1, 100), requires_grad=True)
+    before = head.loss(set_logits, targets, labelled, mode="set", residual_weight_decay=0.0)
+    with torch.no_grad():
+        head.membership_bias.fill_(3.0)
+    after = head.loss(set_logits, targets, labelled, mode="set", residual_weight_decay=0.0)
+    torch.testing.assert_close(before, after)
+    after.backward()
+    assert head.membership_bias.grad is None
+
+    with torch.no_grad():
+        head.membership_bias.fill_(1e-5)
+    low_precision_logits = torch.zeros((1, 100), dtype=torch.bfloat16)
+    corrected = head.membership_logits(low_precision_logits)
+    assert corrected.dtype == torch.float32
+    assert corrected[0, 0].item() == pytest.approx(1e-5, abs=1e-9)
+
+
 def test_rime_marginals_and_entropy_for_zero_mass_bins():
     probabilities = torch.tensor([[0.25, 0.75, 0], [0.25, 0.25, 0.5]])
     mass = feature_marginals(probabilities, torch.tensor([1, 1, 0]), 2)
