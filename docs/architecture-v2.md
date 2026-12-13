@@ -6,7 +6,9 @@ An authentic-feeling hallucinated Chinese character requires two properties simu
 1. **Visual and structural grammaticality**: Crisp stroke geometry (terminations, hooks, optical weight balance, clean intersections) organised according to CJK 2D spatial composition.
 2. **Phono-semantic grounding (形聲)**: Most Chinese characters are phono-semantic compounds in which a **semantic component (意符)** occupies a canonical structural slot whilst a **phonetic component (聲符)** licenses a narrow distribution over Sinitic syllables.
 
-The central empirical question is whether people can recognise a sound cue in a new, well-drawn character. Two target regimes share the same phonological backbone:
+V2 asks whether a visual reader can use a familiar sound cue in a new combination and whether a generator can render that combination convincingly. We can measure performance on withheld real characters and the effect of altering one component without recruiting participants. Whether people recognise the same cue in an invention remains an open empirical question unless independent responses are available.
+
+Two target regimes share the same phonological feature schema.
 
 - **Regime A — Unattested structural coinage ("*xiesheng* / Xu Bing 天書 mode")**:
   Real (or subtly mutated) components combined into *unattested* Ideographic Description Sequence (IDS) trees (`⿰`, `⿱`, `⿸`, `⿺`, `⿴`, …) and typographically harmonised so components squash, stretch, and balance stroke weight natively.
@@ -42,11 +44,13 @@ flowchart LR
         Flow --> Vec
     end
 
-    subgraph Read["Pillar 3: spatial-attention reader (frozen for curation)"]
-        Enc["ConvNeXt backbone\n+ 2D positional encoding"]
+    subgraph Read["Pillar 3: visual reader (frozen for curation)"]
+        Enc["ConvNeXt backbone"]
+        Pool["Global pooling"]
         Slots["Slots: q_sem, q_phon, q_bg"]
         Energy["Structured scores\nover syllables per variety"]
-        Enc --> Slots --> Energy
+        Enc -->|2D positions and Transformer| Slots --> Energy
+        Enc --> Pool --> Energy
     end
 
     Phonology -.->|"feature schema only"| Flow
@@ -54,7 +58,7 @@ flowchart LR
     Vec --> Enc
 ```
 
-The reader and the generator share the phonological feature schema (inventories, feature definitions and indices) but never trainable parameters. The reader used for curation and evaluation is a frozen checkpoint trained on the training split only, so generator training on all glyphs cannot leak held-out reading labels into it.
+Only inventories, feature definitions and indices are shared. The reader is frozen after validation and never shares trainable parameters with the generator. Its scores can guide curation. An independent test of the reader uses attested characters and controlled interventions. A separate test of the generator compares refinements with actual font glyphs.
 
 ---
 
@@ -67,8 +71,8 @@ $$(\text{initial 母}, \text{rounding 呼}, \text{division 等}, \text{class 類
 
 The class field keeps distinctions such as 重紐 (彌 `明三A支平` vs 糜 `明三B支平`) that a bare rime would collapse. The source's position and homophone-group (小韻) identifiers are retained, and the join through `kSBGY` is verified on known entries before coverage is counted.
 
-- **During training**: Middle Chinese and Cantonese are auxiliary tasks alongside Mandarin. They may break Mandarin homophony and expose entering-tone codas (`-p, -t, -k`), voicing, and velar vs sibilant series. Their benefit is measured against a Mandarin-only reader rather than assumed.
-- **At inference**: The reader produces a separate ranked list per variety. These lists are presented as independent suggestions; nothing links a particular Middle Chinese reading to its Mandarin or Cantonese reflex (行 has five Mandarin readings, four Cantonese readings and four Guangyun positions in the local data, with no alignment between them). A coherent multi-variety entry would need a correspondence model learned on aligned readings that allows exceptions and missing reflexes, and is evaluated on whole tuples; this is an extension, not part of the core design. For a modern invention, a Middle Chinese reading is a historical analogue, not a claim about history.
+- The first comparison uses Mandarin alone. If resources allow, add Cantonese and then Middle Chinese as auxiliary tasks, measuring gains on the same Mandarin examples. This tests whether comparative information helps distinguish phonetic series obscured by mergers, palatalisation or loss of entering-tone codas.
+- **At inference**: The reader produces a separate ranked list for each trained variety. These lists are presented as independent suggestions; nothing links a particular Middle Chinese reading to its Mandarin or Cantonese reflex (行 has five Mandarin readings, four Cantonese readings and four Guangyun positions in the local data, with no alignment between them). A coherent multi-variety entry would need a correspondence model learned on aligned readings that allows exceptions and missing reflexes, and is evaluated on whole tuples; this is an extension, not part of the core design. For a modern invention, a Middle Chinese reading is a historical analogue, not a claim about history.
 - Sino-Japanese, Sino-Korean and Sino-Vietnamese readings are a possible future extension and have no task in the current specification.
 
 ### 3.2 Structured scores over valid syllables (replacing independent marginals)
@@ -96,7 +100,7 @@ Replace `384×384` 1-bit pixel masks with `128×128` **clamped signed distance f
 - Extracting the zero-level contour $\{p : \phi(p) = 0\}$ by marching squares yields sharp SVG outlines without greyscale halos. A sharp contour can still trace a malformed stroke, so well-formedness is judged on the rendered contour, not assumed from sharpness.
 
 ### 4.2 End-to-end generator (Regime B): rectified flow-matching U-Net
-Train a compact ~12M parameter U-Net (`2×2` pixel-unshuffle stem so no convolution runs at full `128×128` resolution, residual blocks at `64×64` down to `8×8`, and 2D self-attention at `16×16` and `8×8`), sized to train overnight on the RTX 3060, on the 29,868 CJK unified ideographs covered by `SourceHanSansTC-Regular` (BMP, Extension A and the supplementary ranges, excluding compatibility ideographs) using **rectified flow matching**:
+Train a compact ~12M parameter U-Net (`2×2` pixel-unshuffle stem so no convolution runs at full `128×128` resolution, residual blocks at `64×64` down to `8×8`, and 2D self-attention at `16×16` and `8×8`), sized to train overnight on the RTX 3060, on eligible glyphs from the 29,868 CJK unified ideographs covered by `SourceHanSansTC-Regular` (BMP, Extension A and the supplementary ranges, excluding compatibility ideographs) using **rectified flow matching**:
 - Linearly interpolate $x_t = (1 - t) x_0 + t x_1$ between Gaussian noise $x_0 \sim \mathcal{N}(0, I)$ and ground-truth SDF $x_1 = \phi$, predicting velocity $v_\theta(x_t, t, c) \approx x_1 - x_0$ with the plain (unweighted) mean squared error. Boundary-weighted losses change the optimal velocity field and are tested only as a separate ablation.
 - **Why flow matching should help with v0's blur**: iterative ODE integration (25–40 Euler or Heun steps) can commit to one discrete layout rather than averaging modes, unlike a factorised pixel likelihood. This is a hypothesis tested by the pilot.
 - **Morphing**: spherical linear interpolation $\operatorname{slerp}(x_0^{(A)}, x_0^{(B)}, \lambda)$ between noise seeds, or between ODE-inverted latents of real characters. Inversion is verified first by regenerating real glyphs from their inverted latents and measuring the reconstruction error; morphs are only interpreted once that error is small.
@@ -104,28 +108,36 @@ Train a compact ~12M parameter U-Net (`2×2` pixel-unshuffle stem so no convolut
 ### 4.3 Compositional generation (Regime A): controlled pilot first
 Regime A starts with a controlled pilot rather than a tree language model:
 1. **Controlled pairs**: Select renderable left–right (`⿰`) compounds whose components have role annotations (semantic or phonetic, from Make Me a Hanzi). Hold out whole component combinations, together with their variants, from every trained stage.
-2. **Naive paste**: Render each component's mask on the supersampled canvas, warp it into the operator's child box (box statistics from real decompositions), take the union of the masks and compute the SDF once from the composite mask. Warping SDF values directly is avoided because clamped background values drift away from −1 under scaling.
+2. **Naive paste**: Render each component's mask on the supersampled canvas, warp it into the operator's child box (box statistics from training decompositions), take the union of the masks and compute the SDF once from the composite mask. Warping SDF values directly is avoided because clamped background values drift away from −1 under scaling.
 3. **Typographic refiner**: Train the flow U-Net conditioned on the naive paste, $v_\theta(x_t, t \mid \tilde{\phi})$, on real `(naive paste → true SourceHanSans SDF)` pairs, so it learns optical adjustments (`木 → ⽊` narrowing, `竹 → ⺮` flattening, `辶` cradle kerning, uniform stroke weight).
-4. **Evaluation**: First predict the *existing* held-out compounds from their pastes and compare the simple paste with the refiner against the true glyphs. Then form *new* combinations of the same components in familiar positions, keeping the intended semantic and phonetic roles alongside each glyph for human review.
+4. **Evaluation.** Compare each paste and its refinement with the withheld real glyph. Separate compounds whose two components occur in the same roles and positions in training from those with weaker support. Then generate new, supported pairs. Record both versions, the intended roles and every filtering decision. The layout is supplied in this experiment.
 
-Only if the pilot succeeds is the pipeline extended to stages A2 and A3 and to an IDS tree language model over CHISE IDS sequences (with role tokens from Make Me a Hanzi) for sampling unattested trees.
+A successful refinement pilot justifies a small Regime B trial without the layout input. Longer training, phonological conditioning and an IDS tree model each need a separate decision based on measured cost and the relevant results (§6).
 
 ---
 
 ## 5. Pillar 3: 2D spatial cross-attention reading predictor
 
-To read both held-out real characters and newly hallucinated ones:
+Run three matched Mandarin experiments with the same glyphs, augmentation, syllable inventory, training budget and seed. At inference each model receives only a glyph.
+
+| Reader | Training targets | Question |
+| --- | --- | --- |
+| Pooled CNN | Readings only | How far does global pooling suffice? |
+| Spatial slots | Readings only | Does the spatial architecture help without structural targets? |
+| Spatial slots | Readings plus structural targets | How much do annotations and occupancy supervision add? |
+
+The second comparison holds the spatial model fixed. In the reading-only condition the designated reading slot is trained through syllable prediction. The other slot names describe design intentions. The model receives no semantic, radical, stroke, occupancy or localisation loss. Comparing these readers tests learning from glyph–reading associations. General visual pretraining is a [tentative v3 question](./research-programme-v3.md).
 
 1. **Backbone and training regimen**:
    - A compact ~6M-parameter ConvNeXt-style backbone (stride-4 stem, stages at `32×32` and `16×16`) operating on `128×128` SDFs, retaining a `16×16` spatial feature map, with 2D positional encodings and a small Transformer over the 256 tokens.
    - Standard initialisation, LayerNorm, AdamW (fused, cosine annealing, `bfloat16` autocast), and no premature rank-rollback check.
 2. **Three competitive slots**: Learned queries $q_{\text{sem}}$ (semantic component), $q_{\text{phon}}$ (phonetic component) and $q_{\text{bg}}$ (background sink) compete for the `16×16` tokens with Slot-Attention normalisation across slots.
    - $z_{\text{phon}}$ feeds the structured syllable scores for each variety.
-   - $z_{\text{sem}}$ is supervised with the semantic component identity where Make Me a Hanzi provides one.
+   - In the structurally supervised condition, $z_{\text{sem}}$ is supervised with the semantic component identity where Make Me a Hanzi provides one.
    - The Unihan indexing radical (`kRSUnicode`) and total strokes are predicted from globally pooled features, not from $q_{\text{sem}}$: the indexing radical is a dictionary convention, not necessarily the semantic component. In 錦, Unihan indexes radical 167 (金), whereas the traditional analysis treats 金 as phonetic and 帛 as semantic.
    - Where Make Me a Hanzi stroke-to-component matches give component regions, they supervise slot localisation on part of the data and evaluate it on the rest.
-3. **Attention is diagnostic until tested**: Nothing in the occupancy loss forces the semantic and phonetic slots apart, so attention maps are not evidence of role identification by themselves. The test is a **role swap**: in matched compounds, replace only the semantic side or only the phonetic side; the reading distribution should change much more under the phonetic swap.
-4. **Baselines**: The reader must beat (a) the constant marginal, (b) phonetic-family retrieval given the family key (38.3% top-1 and 69.0% top-5 tonal Mandarin syllables in a leave-one-cluster-out diagnostic), (c) glyph nearest-neighbour reading transfer, and (d) a plain pooled CNN with the same structured head.
+3. **Test role and position separately.** In matched triples, change only the phonetic or only the semantic component. Match changed ink and area. A reader that reacts only to the right side could win about nine in ten comparisons in the provisional pilot. Report each orientation separately, give both equal weight and compare with fixed-side rules. Check whether the new sound cue attracts probability. Insufficient support on either side leaves the role question unresolved. Attention maps stay diagnostic until the test passes.
+4. **Choose the reader on validation data.** Compare with marginal frequencies, visual neighbours, the pooled CNN and privileged baselines given a family key or annotated phonetic. Freeze the choice, thresholds and contrasts before opening the tests. See [specification §4.4](./technical-specification-v2.md#44-reading-evaluation-and-baselines-sdmdeval-toolseval_baselinespy-toolseval_readerpy).
 
 ### 5.1 Splits that measure transfer rather than leakage
 - **Variant clusters**: characters linked by `kSimplifiedVariant`, `kTraditionalVariant`, `kZVariant`, `kSemanticVariant` or `kSpecializedSemanticVariant` are locked to the same split. Omitting the semantic-variant fields leaves 1,737 cross-cluster pairs in BMP and Extension A, including 爲/為, 峯/峰, 裏/裡 and 衆/眾.
@@ -143,8 +155,8 @@ To read both held-out real characters and newly hallucinated ones:
 1. Sample candidate SDFs $\hat{\phi}$ (unconditionally in Regime B, or from new combinations in Regime A) and vectorise their zero-level contours. All later checks run on the SDF re-rendered from the final contour, so nothing depends on SDF values invisible in the output.
 2. **Novelty**: compare against the reference corpus (stated explicitly: the Unicode 13.0 ideographs in `SourceHanSansTC-Regular`) with canonicalised, region-aware IDS at several decomposition depths (Regime A) and with visual nearest neighbours that are robust to small shifts and weight changes; deduplicate the generated set. Visual similarity is kept separate from sound similarity, so a new character may legitimately share a phonetic with an existing one.
 3. **Well-formedness**: ink fraction and connected-component bounds calibrated on the distribution of real glyphs, not fixed by hand (a real `一` has only 5.6% ink at `128²`).
-4. **Readability**: the frozen reader's rime entropy and top-5 syllable mass. Thresholds are set from risk–coverage curves on held-out real glyphs (accuracy against the fraction retained) and rechecked against human judgements, because low entropy can also select familiar-looking copies or confident mistakes.
-5. **Output**: two galleries, *readable* (passes all checks) and *inventive* (novel and well-formed, regardless of reader agreement), each with attention overlays and per-variety reading suggestions.
+4. **Model confidence.** Calibrate top-five syllable mass and rime entropy on within-family validation glyphs. Even a confident suggestion can be wrong.
+5. **Output.** The *inventive* gallery contains candidates that clear the reference and shape checks. The *readable* subset also clears the reader-confidence thresholds. Label this subset as model-selected. Show only available reading heads and overlays.
 
 ### Workflow 2: phonology-conditioned coinage (accidental gaps)
 Train the flow model with **classifier-free guidance** on `(e(s), radical)`, dropping the phonological condition with probability 0.20, the radical with probability 0.20, and both together with probability 0.10. The generator's embedding of $e(s)$ is its own; it shares only the feature schema with the reader.
@@ -153,7 +165,10 @@ Train the flow model with **classifier-free guidance** on `(e(s), radical)`, dro
   2. attested syllables held out from conditioning during training (their characters are trained with the null condition);
   3. unattested combinations of known features, i.e. accidental gaps such as Mandarin `duāng` (absent in every tone locally) or the tonal gap `fō` (only `fó` is attested). `ruá`, `kēi` and `biáng` are attested and are not gaps.
   During training the whole per-syllable residual $E_{\text{syll}}$ is sometimes removed, so feature-only embeddings are in distribution.
-- **Evaluation**: the frozen reader scores each candidate on the full syllable, with the query added to the candidate set by open-vocabulary scoring, and ranks it against matched foils, including same-rime competitors (for `duāng`: `guāng`, `huáng`, `duān`, …). Rime agreement alone does not count as success. The requested radical is tested separately.
+- **Evaluation**: the frozen reader scores each candidate on the full syllable, with the query added to the candidate set by open-vocabulary scoring, and ranks it against matched foils, including same-rime competitors (for `duāng`: `guāng`, `huáng`, `duān`, …). Rime agreement alone does not count as success. Test the requested radical separately when the selected reader has a trained radical head.
 
 ### Success criteria
-Success is measured per batch in a blinded review that mixes real controls, naive recombinations, deliberately malformed controls, unfiltered samples and selected samples. Reviewers give a likely reading, or "no clear cue", before seeing any suggestion, and separately compare the proposed reading with matched foils. Each batch records visual acceptance, phonetic agreement, duplicate rate and the fraction of all proposals that pass all three, by regime and stage, with the same number of draws per model. Only then is it judged whether filtering or unconstrained synthesis improves the yield.
+
+The minimum experiment ends with the controlled Regime A pilot. On withheld real glyphs, report reader performance against baselines, the balanced role intervention and paired changes in outline fidelity. On inventions, report how many raw draws survive rendering, novelty and shape checks, then how many also meet the reader threshold. Keep raw examples and failures. The [technical specification](./technical-specification-v2.md) gives the decision rules for spending more compute.
+
+Human review is optional. Where feasible, reviewers rate structure, drawing quality and familiarity separately and give an unaided reading or abstain before seeing alternatives. Report human results separately. With no responses, human judgements remain unmeasured. A useful refiner can coexist with an inconclusive role test, and a visually inventive glyph can lack a clear sound cue.

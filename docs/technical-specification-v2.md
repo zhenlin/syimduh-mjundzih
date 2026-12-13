@@ -45,7 +45,9 @@ syimduh-mjundzih/
 │   │   └── flow_sampler.py         # Euler/Heun ODE solver, CFG, inversion, slerp morphing
 │   ├── eval/
 │   │   ├── reading.py              # Reading metrics, calibration, risk-coverage curves
-│   │   ├── baselines.py            # Marginal, family-retrieval and glyph-neighbour baselines
+│   │   ├── baselines.py            # Marginal, family, phonetic-copy and visual neighbours
+│   │   ├── visual_duplicates.py    # Cross-split ink-mask search before training
+│   │   ├── selection.py            # Validation-only reader choice
 │   │   └── role_swap.py            # Phonetic- vs semantic-side swap test for the reader
 │   ├── curation/
 │   │   ├── novelty.py              # Shift- and weight-robust visual and IDS novelty, dedup
@@ -63,6 +65,7 @@ syimduh-mjundzih/
 │   ├── fetch_external_data.py      # Fetches Qieyun, CHISE IDS, and Make Me a Hanzi tables
 │   ├── select_pilot_pairs.py       # Selects Regime A pilot compounds and held-out combinations
 │   ├── build_phonology_dataset.py  # Builds inventories, character table, and splits
+│   ├── audit_visual_duplicates.py  # Reviews training neighbours of evaluation glyphs
 │   ├── build_sdf_cache.py          # Precomputes the 128x128 float16 SDF cache
 │   ├── sdf_roundtrip_report.py     # Topology and boundary report for the SDF round trip
 │   ├── eval_baselines.py           # Runs the reading baselines on the frozen splits
@@ -113,6 +116,10 @@ All training is sized for a single consumer **RTX 3060** (Ampere `GA106`, `sm_86
 | Conditional generator (phonology and radical) | ~12M | 64 | 120k steps | 3–5 GB | 8–14 h (overnight) |
 | IDS tree LM (after the pilot) | ~3.5M | 256 | 30 epochs | < 1.5 GB | < 0.5 h |
 | Gallery sampling (256 candidates, 32 Heun steps, CFG) | — | 64 | — | < 2 GB | 1–5 min |
+
+**Minimum run.** Reuse the cache. Profile 50 steps per configuration, then run the three Mandarin readers in §4.4 serially, with one seed. The table implies about 1.3–4 GPU-hours for these readers together before profiling. Reuse their checkpoints for interventions. If the validation gate passes, train one layout refiner (up to 30k steps) and evaluate up to 100 new pairs. This is a complete pilot. Log examples seen, steps, throughput, peak reserved memory, GPU-hours and seed. A single seed supports an exploratory result only.
+
+Longer runs are ceilings. Extend one comparison at a time when it answers a remaining question and measured resources permit. Resume a pilot towards its total step limit. Avoid a grid of languages, auxiliary losses, model sizes and seeds. The full unconditional and conditional runs, IDS model and human studies are optional.
 
 ### 1.4 Data licences and what is checked in
 - **Checked in**: code, documentation, configurations, hand-written test fixtures, and the small Unihan-derived files described in `data/README.md`, with the Unicode License v3 notice in `data/LICENSE-Unicode.txt`.
@@ -211,6 +218,10 @@ Attested syllables such as `ruá`, `kēi` and `biáng` never appear in a gap lis
    - `mmah_type: str | null`, `mmah_semantic: str | null`, `mmah_phonetic: str | null`
    - Every task has its own mask in the batch (`*_mask`); partially labelled rows are kept, never dropped.
 5. **Summary (`data/processed/split_summary.json`)**: clusters and codepoints per split; label coverage per task and split; Middle Chinese status counts per split; quarantine size and causes; residual exposure by phonetic; and the split of every `咼` demonstration character.
+6. **Pre-freeze audit.** Check variant and family exclusions. Keep test labels and test performance out of these decisions.
+   - Search every evaluation glyph, including `pilot_heldout`, against `train`. Compare packed 128² ink masks ($\phi>0$) for exact matches. Separately rank training masks by cosine similarity after area pooling to 32². Retain the nearest 16 per query and all exact matches. This bounds the near-duplicate search.
+   - Verify candidates at 128² by maximising binary IoU over integer shifts of up to four pixels per axis. Count ink beyond the frame in the union. Inspect pairs at or above 0.90 for identical forms. A shared component or a high score alone is insufficient.
+   - For confirmed duplicates, quarantine the entire training variant cluster after the seeded assignment. Preserve all other assignments and recompute exposure. Record the reviewed pairs with the build command. Repeat the visual and pilot audits (§6.3) after any split change. Record the final split and input hashes, seed, search coverage, exposure counts and unresolved issues. Later changes to the audited family list require a new split version.
 
 ---
 
@@ -280,7 +291,9 @@ For a target language $L$ with inventory tensor `feat_table` of shape `(|\mathca
    - Add fixed 2D sinusoidal positional embeddings (`dim = 256`) to the flattened `N = 256` (`16×16`) spatial tokens $F \in \mathbb{R}^{B \times 256 \times 256}$, followed by a 2-layer Transformer self-attention block (`d_model = 256`, `4` heads, MLP width `1024`, `F.scaled_dot_product_attention`) over the 256 spatial tokens so global structural context (`⿰` vs `⿱` vs `⿴`) is integrated before slot pooling.
    - Define 3 learned query vectors $Q = [q_{\text{sem}}, q_{\text{phon}}, q_{\text{bg}}] \in \mathbb{R}^{3 \times 256}$ (`4` heads, head dim `64`).
    - **Competitive slot attention**: compute dot-product affinities $A \in \mathbb{R}^{B \times H \times 3 \times 256}$, normalise with softmax *across the 3 slots* at each spatial location so `semantic`, `phonetic` and `background` partition the `16×16` canvas, then weight-normalise along the 256 tokens (standard Slot Attention update, 2 refinement iterations with GRU and residual MLP). The maps $W_{\text{sem}}, W_{\text{phon}}, W_{\text{bg}} \in [0, 1]^{16 \times 16}$ (averaged over heads) sum to 1 at every location.
-3. **Output heads and multi-task loss**:
+3. **Supervision.** `--supervision {reading-only,structured}` is independent of `--languages`. In both modes `forward(sdf)` takes the glyph alone. Codepoints, IDS, labels, file names and family tags stay outside the forward pass. The reading-only loss includes only the requested varieties' reading losses and their regularisation. Skip semantic, radical, stroke, occupancy and localisation losses entirely. Do not load role targets or select examples by their availability. Any unused outputs required by `ReaderOutput` are ignored for training, reporting and curation. The slot architecture still assigns one query to the reading head. Its other queries have no assigned linguistic interpretation.
+
+   In structured mode use the following targets. `--no-localisation` disables only the last loss and is a separate ablation.
    - $z_{\text{phon}} \in \mathbb{R}^{B \times 256}$ feeds `StructuredSyllableHead` instances for Mandarin ($\lambda_{\text{mand}} = 1.0$), Cantonese ($\lambda_{\text{cant}} = 0.7$) and Middle Chinese ($\lambda_{\text{mc}} = 1.0$), each masked to examples with labels. Cantonese and Middle Chinese are auxiliary; their effect is measured by ablation (§4.4).
    - $z_{\text{sem}} \in \mathbb{R}^{B \times 256}$ feeds a semantic-component classifier over Make Me a Hanzi semantic components with at least 5 training examples ($\lambda_{\text{sem}} = 0.3$, masked to examples with `mmah_semantic`).
    - The **indexing radical** (214-way, from `kRSUnicode`, $\lambda_{\text{rad}} = 0.5$) and total strokes (`SmoothL1Loss`, $\lambda_{\text{stroke}} = 0.05$, masked where missing) are predicted from the mean of all 256 tokens, not from $z_{\text{sem}}$: the indexing radical is a dictionary convention, not necessarily the semantic component (錦 is indexed under 金, which is its phonetic).
@@ -289,7 +302,7 @@ For a target language $L$ with inventory tensor `feat_table` of shape `(|\mathca
 4. **Optimisation (`tools/train_reader.py`)**:
    - Data augmentation (training only, applied batch-wise on the GPU via `F.affine_grid` / `F.grid_sample`): random translation `±6 px` (padded with `-1.0`), random isotropic scale `[0.93, 1.05]`, and mild SDF threshold jitter `±0.04` (simulating slight font-weight variation).
    - Optimiser: `AdamW(lr=6e-4, betas=(0.9, 0.99), weight_decay=5e-2, fused=True)`, batch size `256`, `60` epochs, linear warmup `2` epochs + cosine decay to `1e-5`, gradient clip `1.0`, `bfloat16` autocast, `channels_last`.
-   - Model selection on `val_in` (primary-reading top-5); checkpoints `best_val_in.pt` and `latest.pt` store the model configuration, inventories, split file hash and metrics.
+   - Choose each run's checkpoint by primary Mandarin top-5 on `val_in`. Save `best_val_in.pt` and `latest.pt` with configuration, inventories, supervision, active loss weights, seed, split hash and validation metrics. Choose between runs as specified in §4.4.
    - Budget: est. 0.5–1.5 h and 2–3 GB peak VRAM on the RTX 3060 (§1.3).
 
 ### 4.3 `128×128` SDF rectified flow-matching generator (`sdmd/model/flow_unet.py`)
@@ -319,7 +332,7 @@ For a target language $L$ with inventory tensor `feat_table` of shape `(|\mathca
    - **Default loss**: plain mean squared error $\mathcal{L}_{\text{flow}} = \mathbb{E}_{t, x_0, x_1}\big[\operatorname{mean}_{y,x}\,(v_\theta(x_t, t, c)_{y,x} - v^*_{y,x})^2\big]$, whose minimiser is the conditional mean velocity that rectified flow requires.
    - **Weighted ablation only** (`--loss boundary_weighted`): $w(y, x) = 1 + 2\,\mathbb{I}(|x_1(y, x)| < 0.95)$, normalised per sample. Because the weights depend on the unknown target, the per-pixel minimiser becomes $\mathbb{E}[a_i u_i \mid x_t, t, c] / \mathbb{E}[a_i \mid x_t, t, c]$ (with $a_i = w_i / \sum_j w_j$, $u = x_1 - x_0$) rather than the conditional mean, which biases the ODE. The band also covers everything within 7.6 px of an outline, nearly all ink in dense glyphs. Compare against the default on the same budget before adopting it.
 5. **Optimisation & sampling (`tools/train_flow.py`, `sdmd/model/flow_sampler.py`)**:
-   - Train on the 29,868 SDFs of the §2.5 population, excluding `pilot_heldout` clusters (single font by default for typographic consistency; adding `SC`/`JP`/`HC` regional variants with a `region_emb` token multiplies training cost and is deferred).
+   - The refiner uses only annotated `train` pairs (§6.5). The separate unconditional and conditional generators may use the wider single-font population excluding `pilot_heldout`. Record exact training populations per model. Reader test glyphs seen by such a generator cannot serve as unseen examples for that generator. No generator output or parameter may train the evaluated reader.
    - `AdamW(lr=2e-4, betas=(0.9, 0.99), weight_decay=1e-2, fused=True)`, batch size `64`, `bfloat16` autocast, `channels_last`, linear warmup `2,000` steps then constant LR, EMA decay `0.9995`. Training length is specified in optimiser steps rather than epochs:
      - **Pilot**: `20,000` steps (~43 epochs), est. 1.5–3 h, to verify crisp samples and stable loss before committing to an overnight run.
      - **Full run**: `120,000` steps (~257 epochs over 29,868 glyphs), est. 8–14 h overnight, 3–5 GB peak VRAM, resumable from `latest.pt` at any point.
@@ -332,18 +345,39 @@ For a target language $L$ with inventory tensor `feat_table` of shape `(|\mathca
 ### 4.4 Reading evaluation and baselines (`sdmd/eval/`, `tools/eval_baselines.py`, `tools/eval_reader.py`)
 - **Metrics**, per split and variety: primary-reading top-1 and top-5; any-attested top-1 and top-5; set recall@5 (fraction of a character's attested readings in its top 5); initial, rime and tone top-1; indexing-radical and semantic-component accuracy; expected calibration error; and risk–coverage curves (accuracy against the fraction retained when thresholding on top-5 mass or rime entropy).
 - **Baselines**, on the same frozen splits: (a) constant marginal; (b) family retrieval: rank readings by frequency among the other training clusters with the same `family_key`, falling back to the marginal (it uses information an image-only reader must infer, and gave 38.3% top-1 and 69.0% top-5 tonal Mandarin syllables in a leave-one-cluster-out diagnostic); (c) glyph nearest neighbour: transfer readings from the most similar training glyphs by shift-robust ink IoU at `64²`; (d) the pooled CNN with the same structured heads.
-- **Ablations**: Mandarin-only vs Mandarin + Cantonese vs all three; pooled vs slot reader; with vs without localisation loss; set likelihood vs membership loss.
-- **Role-swap test** (`--role-swap`, after the Regime A compositor exists): for matched left–right compounds with verified roles, build pastes that replace only the phonetic side or only the semantic side with another component of the same role, and measure the change in the Mandarin reading distribution (Jensen–Shannon divergence). The reader passes if phonetic swaps change it clearly more than semantic swaps across matched examples; until then, attention maps are diagnostic only.
-- The demonstration set is reported but not used as evidence: always offering `uo` and `ua` already covers 24 of the 26 `咼` rows.
+- **Phonetic copy** (`phonetic_copy`). Where an annotated phonetic has attested training readings, rank them by training frequency, breaking ties by inventory index. Abstain elsewhere. Report coverage and compare on the same supported rows. This and family retrieval have privileged information. Keep this partial baseline out of model selection.
+- The `咼` demonstration is descriptive. Always offering `uo` and `ua` already covers 24 of its 26 rows.
+
+#### Matched comparisons
+
+| Model key | `--model` | `--supervision` | `--languages` |
+| --- | --- | --- | --- |
+| `pooled` | `pooled` | `reading-only` | `mandarin` |
+| `slot-reading` | `slot` | `reading-only` | `mandarin` |
+| `slot-structured` | `slot` | `structured` | `mandarin` |
+
+Keep data order, training examples, augmentation draws, backbone, syllable head, set loss, seed and optimisation budget matched. The first contrast changes spatial processing, including the Transformer. The second changes structural supervision. Use all three frozen readers on the same role interventions, including a pooled winner. Where resources permit, extend the structured run to Mandarin plus Cantonese and then all three varieties on the same split and compare on common Mandarin rows. Removing localisation alone and replacing set likelihood with membership loss are optional single-factor comparisons. Report missing outcomes as unmeasured.
+
+#### Selection and final evaluation
+
+1. `tools.eval_baselines` and `tools.eval_reader` default to validation. For the curation decision pass only `val_in` and `val_ood` primary Mandarin top-5 values to `sdmd.eval.selection.select_reader`. Both mappings must contain the same model keys, including `marginal`, `family`, `neighbour` and `pooled`. Exclude test scores, demonstration items and human responses from selection.
+2. Require a strict gain over marginal and glyph neighbour on each validation split and over family retrieval on `val_in`. A slot reader must also beat `pooled` on `val_in`. Choose by highest `val_in`, then highest `val_ood`, then ascending model key. Missing required scores cannot substantiate a gain. If none qualifies, revisit the reader on validation data and leave the tests closed.
+3. Save the selected checkpoint hash, split hash, baselines, comparison checkpoints, metrics, thresholds and inference settings in a frozen manifest. Only an explicit final evaluation with that manifest may score `test_in`, `test_ood`, `test_untagged` and supported `test_strict`. Report all locked comparisons in one pass, including negative results. Never reselect on test performance. If a later experiment uses these results for design, reserve fresh confirmation data or mark it exploratory.
+
+#### Balanced role swaps
+
+- Before seeing predictions, build matched triples of pastes with verified roles. Keep the operator, boxes and unchanged component fixed. Replace just the phonetic or just the semantic with a training-supported alternative in the same role and position. Match the two interventions on changed ink (mask XOR area) and component area. Fix tolerances on development examples and record them, all exclusions and residual differences. Keep separate results by familiarity (§6.3) and source. Use matched left- and right-phonetic counts where possible. Do not manufacture support by duplicating rare cases.
+- For base, phonetic-swap and semantic-swap distributions `P`, `Pp` and `Ps`, compute `D = JS(P,Pp) − JS(P,Ps)` in nats. `sdmd.eval.role_swap.role_swap_metrics` takes the three Mandarin logit matrices and the original phonetic side (0 left, 1 right). Report counts, mean D and win fraction (positive D wins, ties count half) for each side, the observed mix and an equal-weight average of the sides. Always-left and always-right rules score their respective prevalences in the observed mix and 50% when balanced. Where the replacement has training readings, also report the change in mass assigned to those readings and coverage.
+- Use the support audit to designate the primary intervention set before scoring. The pilot requires ten distinct original phonetics per side for interpretation. This is a provisional safeguard against drawing conclusions from a few repeated components. It does not establish statistical power. Resample whole phonetic groups within side for paired 95% bootstrap intervals. Require the lower bound for mean D to exceed zero on **each** side and the balanced win fraction to exceed 50%. Missing or sparse orientations give an inconclusive test. Until a reader passes, label its maps diagnostic. Passing establishes sensitivity on these interventions. Only reading-only runs address emergence without structural labels.
 
 ---
 
-## 5. Curation, coinage and human evaluation (`sdmd/curation/`)
+## 5. Curation, coinage and optional human evaluation (`sdmd/curation/`)
 
-Every check below runs on the SDF re-rendered from the final SVG (§3.3 then §3.1 steps 4–5 on the rasterised path), so nothing depends on SDF values that the output does not show. The reader is always a frozen checkpoint trained on the `train` split (§4.2); it shares no parameters with the generator.
+Score the visible output of each stage by re-rendering its SVG (§3.3 then §3.1 steps 4–5 on the rasterised path). Retain the raw sample separately for diagnosing conversion losses. The reader is always a frozen checkpoint trained on the `train` split (§4.2); it shares no parameters with the generator.
 
 ### 5.1 Novelty (`sdmd/curation/novelty.py`)
-- **Reference corpus**, stated in every report: the 29,868 Unicode 13.0 ideographs of §2.5 rendered in `SourceHanSansTC-Regular`.
+- **Reference corpus.** State the versions and coverage of the search, starting with the 29,868 Unicode 13.0 ideographs of §2.5 in `SourceHanSansTC-Regular`. Record training-set absence, reference matches, structural matches where assessable and unresolved cases separately. Say “no match found in the searched resources”. An unrecognised variant or missing decomposition leaves uncertainty.
 - **Visual novelty**: robust IoU between `64×64` ink masks, taken as the maximum over shifts of up to ±2 px and over 1 px dilation or erosion of the candidate (small alignment and weight changes). `max_iou` and `nearest_codepoint` are computed against every reference glyph on the GPU.
 - **Threshold**: reject a candidate whose `max_iou` exceeds the 99th percentile of robust nearest-neighbour IoU between distinct real characters that are not in the same variant cluster, computed once from the cache.
 - **Structural novelty (Regime A)**: canonicalised IDS (§6.1) compared with the corpus at decomposition depths 1–3; a new combination must not match any reference character at any depth.
@@ -356,22 +390,27 @@ Every check below runs on the SDF re-rendered from the final SVG (§3.3 then §3
 
 ### 5.3 Readability and galleries
 - From the frozen reader: normalised rime entropy $\tilde{H}_{\text{rime}} = H(P(\text{rime} \mid \hat{\phi})) / \log |\mathcal{R}|$ with $P(\text{rime} = r \mid \hat{\phi}) = \sum_{s : \text{rime}(s)=r} P(s \mid \hat{\phi})$, and top-5 syllable mass.
-- **Thresholds** are chosen on the `val_in` risk–coverage curve to reach a stated any-attested top-5 accuracy, reported together with the fraction of real glyphs retained, then rechecked against human judgements (§5.6). Low entropy can also select familiar-looking copies or confident mistakes, so these thresholds are never treated as evidence of readability by themselves.
-- **Two galleries**: *readable* (novel, well-formed and passing the readability gate) and *inventive* (novel and well-formed, regardless of reader agreement). Regime B is reported on both.
+- Choose thresholds on the `val_in` risk–coverage curve to reach a prespecified any-attested top-5 accuracy. Report the retained fraction and freeze the threshold before final evaluation. If the target is unattainable, report this and omit the confidence filter. Low entropy can select familiar-looking copies or confident mistakes.
+- The *inventive* gallery passes the novelty and shape filters. Its *readable* subset also passes the confidence filter. Mark the latter as model-selected. Report both separately and preserve unfiltered examples.
 
 ### 5.4 Phonology-conditioned coinage (`tools/hallucinate.py --mode gap`)
 - **Query types** (from §2.4): (1) attested syllables; (2) attested syllables held out from conditioning; (3) gap-list entries (`tonal` or `segmental`). Each query also names a radical, e.g. `--pinyin duang1 --radical 167`.
 - **Generation**: compute $e(s^*)$ from features with $E_{\text{syll}} = 0$, sample $K = 32$ candidates at CFG $\gamma = 2.5$, and apply §5.1–5.2.
 - **Scoring**: build a candidate set of the query and matched foils from the inventory: 3 with the same rime and a different initial, 3 with the same initial and a different rime, and every attested tone of the same segments. For `duāng`, for example: `guāng`, `huáng`, `zhuāng`, `duān`, `dāng`, …. Score each with the frozen reader's open-vocabulary scoring (§4.1) on the full syllable. A candidate succeeds if the query ranks first; report the distribution of the query's rank by query type. Rime agreement alone is not success.
-- **Radical**: report separately whether the requested radical is among the reader's top-5 indexing radicals and, where applicable, its semantic-component prediction.
+- **Radical.** Use top-5 indexing radicals and report semantic-component scores separately, only where the corresponding heads were trained. If absent, record unmeasured. An untrained head cannot verify a request.
 
 ### 5.5 Dictionary cards (`sdmd/curation/cards.py`)
-Each card shows the SVG glyph, the $W_{\text{sem}}$ / $W_{\text{phon}}$ overlay (marked as diagnostic unless the role-swap test has passed, §4.4), the nearest reference glyph with its `max_iou`, and the top-3 suggestions for each variety as independent lists. The Middle Chinese suggestion is labelled as a historical analogue; no cross-variety tuple is implied.
+Label each invention and reading as hypothetical. Show its SVG, nearest reference glyph with `max_iou`, search scope, provenance ID and independent top-three lists for trained varieties only. Label Middle Chinese a historical analogue. Include attention overlays only for slot readers, marked diagnostic until §4.4 passes. Omit unavailable heads.
 
-### 5.6 Blinded review batches (`sdmd/curation/review.py`, `tools/build_review_batch.py`)
-- **Batch composition** (default 100 items, shuffled, with a separate answer key): 15 real controls (rare characters), 15 naive recombinations (pastes without refinement), 10 malformed controls (deleted strokes, misaligned pastes), 30 unfiltered samples and 30 selected samples. Each model under comparison contributes the same number of raw draws.
-- **Reviewer form**, per item: (1) does this look like a real character (yes / unsure / no); (2) a likely reading in Pinyin, or "no clear cue", given before any suggestion is shown; (3) only then, a forced choice between the proposed reading and its matched foils (§5.4).
-- **Metrics**, by regime, stage and item type: visual acceptance rate, phonetic agreement (free response and forced choice), duplicate rate, and the fraction of all proposals passing all three. Filtering is judged useful only if selected samples beat unfiltered ones on these metrics at equal draws.
+### 5.6 Evaluation with or without responses (`sdmd/curation/review.py`)
+
+**Default evaluation requires no participants.** For a fixed draw budget per method, log the seed, checkpoint, split, query or pair, raw output, refinement, final SVG and each rejection reason. Compare pastes and refinements on the same inputs. Report the number attempted, renderable, reference-distinct, structurally screened where possible, deduplicated, within shape bounds and selected by confidence, each as counts and fractions of all draws. Include a seeded random sample and failures. Track duplicate and unresolved rates separately. Report held-out reconstruction (§6.5), reading prediction (§4.4) and query ranks (§5.4) on their respective tasks. Neither the selecting reader's confidence nor a filter survival rate measures human acceptance.
+
+**Optional blinded review** (`tools/build_review_batch.py`). Use an offline form with a hidden key, shuffled order and CSV export. A small block can sample rare real glyphs, independently prepared pseudocharacters, malformed controls matched for ink and complexity, naive pastes, refinements, unfiltered draws and selected samples. Keep development items separate. Counterbalance raw and refined versions across blocks so a reviewer does not see both versions of an item. Record unavailable strata and the actual sample sizes.
+
+1. Ask separately about structural acceptability in the target tradition, typographic quality in the target style and prior familiarity. Use graded ratings with an unsure option. Documentary attestation is checked separately.
+2. Collect an unaided reading with tone, optional alternatives and confidence, or an explicit abstention. Save free responses for the entire block before showing any suggested reading or matched foils. Record prompted choices separately. Skip naming for purely visual items.
+3. Report ratings, unaided agreement, abstention, prompted choices and uncertainty separately by source and stage. Keep missing responses distinct from abstentions. With no responses, mark all behavioural measures unmeasured and continue. An individual inspection is descriptive. Population or distributional claims require multiple independent readers per item and evidence of reliability. See [tentative v3](./research-programme-v3.md) for the study design.
 
 ---
 
@@ -388,18 +427,20 @@ Make Me a Hanzi `etymology` (type `pictophonetic`, `semantic`, `phonetic`) is ma
 ### 6.3 Pilot pairs (`sdmd/ids/pairs.py`)
 - **Candidates**: characters whose depth-1 IDS is `⿰` with two components that are themselves renderable in the font and have annotated roles (semantic left and phonetic right, or the reverse).
 - **Held-out combinations**: 10% of the distinct (semantic component, phonetic component) pairs, chosen at random with `seed = 20261212`, together with every member of their variant clusters, are written to `data/processed/pilot_heldout.txt` before the split build (§2.5) and excluded from training of every model.
-- **New combinations**: (semantic, phonetic) pairs whose components each occur in training in the same position, but which never co-occur in any reference character after canonicalisation (§6.1). Sample equal numbers per semantic component, preferring components with many training examples.
+- **Exposure audit.** After split assignment, rerun `tools.select_pilot_pairs` with `--split-table`. Preserve the exclusion file. Classify every annotated held-out glyph by whether its canonical semantic and phonetic components appear in the same roles and positions among annotated `train` candidates (both, semantic only, phonetic only, neither). `pilot_summary.json` reports support and distinct phonetics by side. Count variants as glyphs for coverage and group them for uncertainty. Component occurrence elsewhere in a glyph is a separate exposure.
+- **New combinations.** Use only pairs whose components each occur in training in the same role and position and never co-occur in the canonical reference decompositions. Prefer frequent semantic roles and use equal numbers per selected role. `--max-semantics 20 --per-semantic 5` gives at most 100 pairs. Record actual counts, distinct phonetics and orientation. The selection distribution should be preserved for yield. Draw a separate, orientation-balanced subset for the role diagnostic. If scarce, expand the candidate pool using `--max-semantics 32 --per-semantic 8` for up to 256 metadata pairs, without generating extra refined glyphs. Keep held-out real and invented interventions separate.
 
 ### 6.4 Naive compositor (`sdmd/ids/compositor.py`)
-- Child boxes per `(operator, child index)` are the medians, over real decompositions, of each component's stroke bounding box (from Make Me a Hanzi graphics and matches, mapped to the em box), with defaults where data are sparse: `⿰` left `[0.0, 0.42] × [0.0, 1.0]`, right `[0.40, 1.0] × [0.0, 1.0]`; `⿱` top `[0.0, 1.0] × [0.0, 0.45]`, bottom `[0.0, 1.0] × [0.43, 1.0]`.
+- Child boxes per `(operator, child index)` are the medians, over training decompositions, of each component's stroke bounding box (from Make Me a Hanzi graphics and matches, mapped to the em box), with defaults where data are sparse: `⿰` left `[0.0, 0.42] × [0.0, 1.0]`, right `[0.40, 1.0] × [0.0, 1.0]`; `⿱` top `[0.0, 1.0] × [0.0, 0.45]`, bottom `[0.0, 1.0] × [0.43, 1.0]`.
 - Render each component's binary mask on the `512²` canvas, crop it to its ink bounding box, resample it into the child box (area resampling), take the union of the masks, and compute the SDF of the composite once with §3.1 steps 4–5. SDF values are never warped or scaled directly: clamped background values would drift away from −1.
 
 ### 6.5 Refiner and evaluation (`tools/build_refiner_pairs.py`, `tools/train_flow.py --mode layout_refiner`)
-- Build `(naive_paste_sdf, true_sdf)` pairs for all training candidates and train `SDFRectifiedFlowUNet` from scratch in layout-refiner mode (§4.3, layout dropout 15%).
-- **Held-out existing compounds**: generate from each paste and compare both the paste and the refined output with the true glyph: IoU, enclosed-space and component mismatches, and boundary displacement (§3.4). The refiner must beat the paste.
-- **New combinations**: generate glyphs, keep the intended semantic and phonetic roles with each one, apply §5.1–5.2, and send them to blinded review (§5.6) together with the role-swap test of the reader (§4.4).
+- Train on annotated `train` pairs only, using layout dropout of 15%. Use validation examples for development. Freeze the refiner, sampling settings, test triples and analysis before scoring `pilot_heldout`.
+- **Existing compounds.** Compare paste and refinement against the true glyph on exactly the same cases. Primary analysis uses the both-familiar stratum. Give each variant cluster equal weight. Report paired changes in mask IoU and mean boundary displacement with 95% intervals resampling clusters. Report all other familiarity strata and exact topology differences as diagnostics (§3.4). Report failures in the denominator, assigning zero IoU for an unrenderable output.
+- **New combinations.** Keep the same pair IDs across stages. Compare the paste and refinement by the automatic report (§5.6). Record matched role swaps separately (§4.4). For an invention there is no ground-truth glyph or unique reading.
+- **Continuation.** A positive mean paired IoU gain, no increase in mean boundary displacement on renderable pairs or in render failure rate, and at least one distinct new refinement within the shape bounds justify a small unconditional pilot. Report uncertainty even when this engineering rule passes. Missing support or a failed comparison calls for diagnosis before scaling. A role-test failure limits claims about the reader. It does not invalidate a shape-only result. Require a passing role test on the chosen reader and usable validation calibration before spending compute on phonology-conditioned coinage. Each extension also needs a profiled cost estimate. No decision depends on elicitation.
 
 ### 6.6 Extensions after the pilot
 - **Stage A2**: a known phonetic with an invented semantic-side component, using a per-pixel layout mask that fixes the phonetic side and leaves the semantic side free (§4.3); requires training with random box masks.
 - **Stage A3**: two unfamiliar components (Regime B samples, assessed with the same tools).
-- **IDS tree language model** (`sdmd/ids/tree_lm.py`, `tools/train_ids_lm.py`): a 4-layer causal Transformer (`d_model = 256`, `4` heads, ~3.5M parameters) over prefix-serialised trees with role tokens (`<bos> ⿰ [SEM] 氵 [PHON] ⿱ 艹 句 <eos>`), with stack-tracked arity masking so every sample is a complete tree, rejecting any tree that matches a canonicalised reference IDS. Built only if the pilot shows that refined new combinations are accepted and read.
+- **IDS tree language model** (`sdmd/ids/tree_lm.py`, `tools/train_ids_lm.py`): a 4-layer causal Transformer (`d_model = 256`, `4` heads, ~3.5M parameters) over prefix-serialised trees with role tokens (`<bos> ⿰ [SEM] 氵 [PHON] ⿱ 艹 句 <eos>`), with stack-tracked arity masking so every sample is a complete tree, rejecting any tree that matches a canonicalised reference IDS. Consider only after the refinement and role checks pass and a wider range of layouts is needed.

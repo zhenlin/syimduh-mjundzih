@@ -1,19 +1,19 @@
 # syimduh-mjundzih (深度文字)
 
-A deep-learning and computational-phonology project that deliberately invents new Chinese characters: glyphs that are typographically clean and structurally plausible but not in Unicode, each with plausible Sinitic readings (Mandarin, Cantonese and Middle Chinese).
+A deep-learning and computational-phonology project that deliberately invents new Chinese characters. The glyphs should be typographically clean and structurally plausible, yet absent from the Unicode ideographs they are checked against. Each comes with suggested Sinitic readings: Mandarin first, with Cantonese and Middle Chinese as extensions.
 
 ## Approach
 
 - **Glyphs** are represented as `128×128` clamped signed distance fields, generated with rectified flow matching and vectorised to SVG.
-- **Invention is staged.** A controlled pilot first combines known semantic and phonetic components in new ways (Regime A); end-to-end generation of unfamiliar shapes follows (Regime B).
-- **Readings** come from a reader that scores whole syllables over each variety's attested inventory, with spatial slots for the semantic and phonetic components. It must beat simple baselines, and its attention is trusted only after a role-swap test.
-- **Evaluation** keeps character variants and phonetic families apart across splits, so accuracy measures transfer rather than leakage, and generated characters are judged by blinded human review, not by the model's own confidence.
+- **Invention is staged.** A controlled pilot first combines known semantic and phonetic components in new ways (Regime A); end-to-end generation of unfamiliar shapes (Regime B) follows if the pilot succeeds.
+- **Readings** are ranked over valid whole syllables. Comparing pooled and spatial readers trained on glyphs and readings alone with a structurally supervised reader tests what the annotations contribute.
+- **Evaluation** is automatic during development. It uses variant and phonetic-family holdouts, balanced component swaps, reconstruction of real compounds and fixed sampling budgets, and only validation data guide reader selection. Novelty is reported against the searched inventory, because a character missing there may still be attested elsewhere. Human judgement of the inventions waits until there is something substantial to show.
 
-The design and its rationale are in [architecture v2](docs/architecture-v2.md); exact schemas, models and losses are in the [technical specification](docs/technical-specification-v2.md).
+See the [v2 architecture](docs/architecture-v2.md) and [technical specification](docs/technical-specification-v2.md) for the active design. The [tentative v3 research programme](docs/research-programme-v3.md) sets out possible follow-up experiments and their resource requirements.
 
 ## Status
 
-Work in progress. The v2 design is complete and its implementation has started; no v2 model has been trained yet. The code of the 2021 prototype remains in the repository for reference, and the [2021 prototype retrospective](docs/2021-prototype-retrospective.md) explains why it fell short.
+The v2 data foundations are built, the dataset splits are frozen, and the first evaluation tools are implemented. No v2 model has been trained yet. The code of the 2021 prototype remains in the repository for reference, and the [2021 prototype retrospective](docs/2021-prototype-retrospective.md) explains why it fell short.
 
 ## Getting started
 

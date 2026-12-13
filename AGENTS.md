@@ -6,7 +6,7 @@
 
 Before modifying models or data pipelines, read:
 1. `agent-notes/checkpoint.md` — Live status of completed work, open decisions, and planned milestones.
-2. `agent-notes/execution-plan-v2.md` — Phased work-package plan (`WP-0`–`WP-11`, GPU-host stages `S1`–`S5`, blinded review rounds `H1`–`H3`, gates `G0`–`G3`), write-lock boundaries for sub-agents, acceptance tests, and launch commands.
+2. `agent-notes/execution-plan-v2.md` — Phased work-package plan (`WP-0`–`WP-11`, GPU-host stages `S1`–`S5`, optional blinded review rounds `R1`–`R3`, gates `G0`–`G3`), write-lock boundaries for sub-agents, acceptance tests, and launch commands.
 3. `docs/2021-prototype-retrospective.md` — Post-mortem of the June–July 2021 v0 prototype (`sdmd` v0) and pitfalls to avoid.
 4. `docs/architecture-v2.md` — Target v2 design (Middle Chinese and multi-dialect phonological hub, `128×128` clamped SDF flow matching and IDS priors, 2D spatial cross-attention reading model, and closed-loop curation).
 5. `docs/technical-specification-v2.md` — Authoritative v2 schemas, tensor/SDF conventions, module interfaces, loss functions, and CLI specifications.
@@ -76,4 +76,5 @@ Follow this strict separation for all Markdown output:
    - Separate **underlying phonological structure** from surface orthography (as in `sdmd/phonology/mandarin/pinyin.py`).
    - Model distributions over **phonotactically valid syllable inventories** (via structured phonological feature embeddings) rather than conditionally independent marginal heads, and handle polyphony (`多音字`) explicitly.
    - When evaluating reading prediction, account for **character variants** (all of `kSimplifiedVariant`, `kTraditionalVariant`, `kZVariant`, `kSemanticVariant` and `kSpecializedSemanticVariant`) and ***xiesheng* (諧聲) phonetic families** (keep every candidate family tag with its source, and quarantine training clusters that share any tag with a held-out family) so splits measure genuine compositional transfer rather than leakage.
-   - Report primary-reading accuracy, any-attested accuracy and set recall separately, and always against the baselines in the specification (§4.4). Treat attention maps as diagnostic until the role-swap test passes.
+   - Report primary-reading accuracy, any-attested accuracy and set recall separately, and always against the baselines in the specification (§4.4). Select readers on `val_in` and `val_ood` only. Treat attention maps as diagnostic until the role-swap test passes for both phonetic positions.
+   - Human elicitation is optional throughout. Report missing human judgements as unmeasured and distinguish computational proxies from evidence about readers. [Tentative v3](docs/research-programme-v3.md) describes research options outside the v2 execution plan.
