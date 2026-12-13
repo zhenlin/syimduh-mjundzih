@@ -11,7 +11,7 @@ import re
 import shutil
 from collections import Counter
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 from sdmd.glyph.sdf import DEFAULT_FONT
 from sdmd.ids.parser import component_sets, direct_component_sets, load_ids, load_mmah_etymologies
@@ -77,6 +77,7 @@ def build_dataset(
     mmah_path: Path = MMAH_DICTIONARY_PATH,
     pilot_path: Path | None = Path("data/processed/pilot_heldout.txt"),
     audited_path: Path | None = Path("data/families_audited.csv"),
+    visual_duplicates: Iterable[tuple[int, int]] = (),
 ) -> dict[str, Any]:
     """Build parquet and summary outputs from local inputs and optional annotations."""
     import pyarrow as pa
@@ -118,6 +119,7 @@ def build_dataset(
         ids_direct_components=ids_direct_by_cp,
         pilot_path=pilot_path,
         audited_path=audited_path,
+        visual_duplicates=visual_duplicates,
     )
 
     syllable_indexes = {
@@ -238,6 +240,19 @@ def _build_summary(records, splits, population: set[int]) -> dict[str, Any]:
     }
 
 
+def _parse_visual_duplicate(value: str) -> tuple[int, int]:
+    """Parse one reviewed pair written as two U+XXXX codepoints."""
+    match = re.fullmatch(r"U\+([0-9A-Fa-f]{4,6}),U\+([0-9A-Fa-f]{4,6})", value)
+    if match is None:
+        raise argparse.ArgumentTypeError(
+            "expected U+TRAIN,U+EVAL with 4–6 hexadecimal digits per codepoint"
+        )
+    train_cp, eval_cp = (int(part, 16) for part in match.groups())
+    if any(cp > 0x10FFFF or 0xD800 <= cp <= 0xDFFF for cp in (train_cp, eval_cp)):
+        raise argparse.ArgumentTypeError("codepoints must be Unicode scalar values")
+    return train_cp, eval_cp
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--unihan", type=Path, default=DEFAULT_UNIHAN)
@@ -247,6 +262,11 @@ def main() -> None:
     parser.add_argument("--out-dir", type=Path, default=DEFAULT_OUTPUT)
     parser.add_argument("--pilot-heldout", type=Path, default=Path("data/processed/pilot_heldout.txt"))
     parser.add_argument("--audited", type=Path, default=Path("data/families_audited.csv"))
+    parser.add_argument(
+        "--visual-duplicate", type=_parse_visual_duplicate, action="append", default=[],
+        metavar="U+TRAIN,U+EVAL",
+        help="reviewed train/evaluation visual duplicate pair; may be repeated",
+    )
     args = parser.parse_args()
     population = cache_population(args.sdf_meta) if args.sdf_meta else font_population(args.font)
     external_dir = args.external_dir
@@ -259,6 +279,7 @@ def main() -> None:
         mmah_path=external_dir / "makemeahanzi_dictionary.jsonl",
         pilot_path=args.pilot_heldout,
         audited_path=args.audited,
+        visual_duplicates=args.visual_duplicate,
     )
     run_dir = os.environ.get("SDMD_RUN_DIR")
     if run_dir:

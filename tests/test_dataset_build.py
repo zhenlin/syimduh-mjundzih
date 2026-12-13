@@ -151,3 +151,44 @@ def test_local_population_split_assignments_have_expected_coverage() -> None:
         for cluster_id, cluster in result.clusters.items()
         if result.assignments[cluster_id] == "train"
     )
+
+
+def test_cli_parses_repeated_visual_duplicate_pairs(tmp_path, monkeypatch, capsys) -> None:
+    unihan_path = tmp_path / "unihan.p"
+    unihan_path.write_bytes(pickle.dumps({}))
+    metadata_path = tmp_path / "sdf.meta.json"
+    metadata_path.write_text(json.dumps({"codepoints": [0x4E00]}), encoding="utf-8")
+    received = {}
+
+    def fake_build_dataset(unihan, population, **kwargs):
+        received.update(kwargs)
+        return {"ok": True}
+
+    monkeypatch.setattr(build_phonology_dataset, "build_dataset", fake_build_dataset)
+    monkeypatch.delenv("SDMD_RUN_DIR", raising=False)
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "build_phonology_dataset",
+            "--unihan", str(unihan_path),
+            "--sdf-meta", str(metadata_path),
+            "--visual-duplicate", "U+4E00,U+4E01",
+            "--visual-duplicate", "U+4E02,U+4E03",
+        ],
+    )
+    build_phonology_dataset.main()
+    assert received["visual_duplicates"] == [(0x4E00, 0x4E01), (0x4E02, 0x4E03)]
+    assert json.loads(capsys.readouterr().out) == {"ok": True}
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["4E00,U+4E01", "U+4E00, U+4E01", "U+110000,U+4E01", "U+D800,U+4E01"],
+)
+def test_visual_duplicate_cli_rejects_malformed_unicode(value, tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        "sys.argv", ["build_phonology_dataset", "--visual-duplicate", value]
+    )
+    with pytest.raises(SystemExit) as error:
+        build_phonology_dataset.main()
+    assert error.value.code == 2

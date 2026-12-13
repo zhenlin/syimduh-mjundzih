@@ -80,9 +80,33 @@ The following jobs use the GPU host's existing Unihan pickle and TC Regular font
 | Reserve pilot combinations | `uv run python -m tools.remote run pilot-pairs -- python -m tools.select_pilot_pairs --sdf-meta data/cache/sdf_128_shs_tc_regular.meta.json` |
 | Build inventories and splits | `uv run python -m tools.remote run phonology -- python -m tools.build_phonology_dataset --sdf-meta data/cache/sdf_128_shs_tc_regular.meta.json` |
 
-The pilot exclusions must precede split assignment. Review `roundtrip_report.json`, `worst_cases.png` and `split_summary.json` before freezing the splits. The summary distinguishes clusters excluded for a family tag, an IDS component or both. A header-only [audited family list](../data/families_audited.csv) leaves `test_strict` empty. After updating that list, rerun the phonology job.
+The pilot exclusions must precede split assignment. Reuse a completed cache and report when the font, renderer and settings match. Check `roundtrip_report.json`, `worst_cases.png` and `split_summary.json`. Inspect quarantine by tag, direct component and phonetic character, and record residual exposure. A header-only [audited family list](../data/families_audited.csv) leaves `test_strict` empty.
 
-Once the splits are fixed, pass `--split-table data/processed/characters_v2.parquet --novel-out data/processed/novel_pairs.json` to the pilot job to select new combinations from components observed in training. This mode preserves the original exclusions.
+After each split build, run the following audit before freezing the splits. It preserves the original exclusions.
+
+```bash
+uv run python -m tools.remote run pilot-audit -- python -m tools.select_pilot_pairs \
+  --sdf-meta data/cache/sdf_128_shs_tc_regular.meta.json \
+  --split-table data/processed/characters_v2.parquet \
+  --max-semantics 20 --per-semantic 5 --novel-out data/processed/novel_pairs.json
+```
+
+Read `pilot_summary.json` in the pulled run. Check the number of both-familiar compounds and distinct phonetics on each side. The defaults allow up to 100 new pairs. If one side is scarce, a separate `--max-semantics 32 --per-semantic 8` run with a different `--novel-out` path can supply extra swap controls without generating more glyphs. After updating the audited family list, rerun the phonology build and this audit. See the [technical specification](./technical-specification-v2.md) for the remaining leakage checks and freeze procedure.
+
+### Checking for visual leakage
+
+Run the image audit on the provisional split and again after any change.
+
+```bash
+uv run python -m tools.remote run visual-audit -- python -m tools.audit_visual_duplicates \
+  --sdf-cache data/cache/sdf_128_shs_tc_regular \
+  --split-table data/processed/characters_v2.parquet \
+  --neighbours 16 --shift 4 --review-iou 0.90
+```
+
+Pull the run and check `visual_summary.json`, `visual_pairs.csv` and the contact sheets under `visual_review/`. Review the differing strokes before classifying a pair. For each confirmed duplicate, append `--visual-duplicate U+TRAIN,U+EVAL` to the phonology build command, substituting the two hexadecimal codepoints in **training, evaluation** order. Pass the complete list on every rebuild of that version. Omitting the flags regenerates the provisional assignments.
+
+Check that only the approved training clusters moved to quarantine and that every within-family evaluation key still has training support. Repeat both the pilot and image audits. Preserve the reviewed command, input hashes, final character table SHA-256 and audit summaries with the split version. A header-only family list leaves strict performance unmeasured.
 
 ## 6. Maintenance
 

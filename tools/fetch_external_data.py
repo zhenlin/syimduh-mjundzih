@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import pickle
+import re
 import tempfile
 from pathlib import Path
 from typing import Callable
@@ -113,11 +114,12 @@ def _normalise_ids(raw_files: list[Path], output: Path) -> int:
             if len(columns) < 3:
                 continue
             cp_token, char = columns[0].strip(), columns[1].strip()
-            if not cp_token.startswith("U+"):
+            match = re.fullmatch(r"U\+([0-9A-Fa-f]{1,6})|U-([0-9A-Fa-f]{8})", cp_token)
+            if match is None:
                 continue
             try:
-                codepoint = int(cp_token[2:], 16)
-                if not 0 <= codepoint <= 0x10FFFF:
+                codepoint = int(match.group(1) or match.group(2), 16)
+                if not 0 <= codepoint <= 0x10FFFF or 0xD800 <= codepoint <= 0xDFFF:
                     continue
             except ValueError:
                 continue

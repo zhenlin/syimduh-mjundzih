@@ -200,6 +200,7 @@ def build_split_assignments(
     ids_components: Mapping[int, set[int]] | None = None,
     ids_direct_components: Mapping[int, set[int]] | None = None,
     mm_semantic: Mapping[int, str] | None = None,
+    visual_duplicates: Iterable[tuple[int, int]] = (),
     pilot_path: Path | None = Path("data/processed/pilot_heldout.txt"),
     audited_path: Path | None = Path("data/families_audited.csv"),
     seed: int = DEFAULT_SEED,
@@ -358,6 +359,66 @@ def build_split_assignments(
         assignments[cluster_id] = "val_untagged"
     for cluster_id in test_untagged:
         assignments[cluster_id] = "test_untagged"
+
+    # Reviewed visual duplicates are a post-assignment quarantine. Validate
+    # every ordered pair against the untouched seeded split before moving any
+    # training cluster, so one pair cannot change how another pair is checked.
+    visual_pairs_input = list(visual_duplicates)
+    canonical_visual_pairs: set[tuple[int, int]] = set()
+    visual_training_clusters: set[int] = set()
+    evaluation_splits = {
+        "val_in", "test_in", "val_ood", "test_ood", "val_untagged",
+        "test_untagged", "test_strict", "pilot_heldout",
+    }
+    for training_cp, evaluation_cp in visual_pairs_input:
+        if training_cp not in variant_ids or evaluation_cp not in variant_ids:
+            raise ValueError(
+                "visual duplicate pair contains a codepoint outside the population: "
+                f"U+{training_cp:04X},U+{evaluation_cp:04X}"
+            )
+        training_cluster = variant_ids[training_cp]
+        evaluation_cluster = variant_ids[evaluation_cp]
+        training_split = assignments[training_cluster]
+        evaluation_split = assignments[evaluation_cluster]
+        pair_label = f"U+{training_cp:04X},U+{evaluation_cp:04X}"
+        if training_split != "train":
+            raise ValueError(
+                f"visual duplicate pair {pair_label} is stale or reversed: "
+                f"first codepoint is assigned to {training_split}, not train"
+            )
+        if evaluation_split not in evaluation_splits:
+            raise ValueError(
+                f"visual duplicate pair {pair_label} is stale or reversed: "
+                f"second codepoint is assigned to {evaluation_split}, not an evaluation split"
+            )
+        canonical_visual_pairs.add((training_cp, evaluation_cp))
+        visual_training_clusters.add(training_cluster)
+
+    for cluster_id in visual_training_clusters:
+        assignments[cluster_id] = "quarantine"
+        causes["visual_duplicate"] += 1
+    if visual_pairs_input:
+        remaining_training_keys = {
+            cluster.family_key
+            for cluster_id, cluster in clusters.items()
+            if assignments[cluster_id] == "train"
+        }
+        unsupported_in_series = sorted({
+            cluster.family_key
+            for cluster_id, cluster in clusters.items()
+            if assignments[cluster_id] in {"val_in", "test_in"}
+            and cluster.family_key not in remaining_training_keys
+        })
+        if unsupported_in_series:
+            raise ValueError(
+                "visual duplicate quarantine would leave val_in/test_in family keys "
+                "without a training cluster: " + ", ".join(unsupported_in_series)
+            )
+        quarantine_summary["clusters_by_cause"] = dict(causes)
+        quarantine_summary["visual_duplicate_pairs"] = [
+            f"U+{training:04X},U+{evaluation:04X}"
+            for training, evaluation in sorted(canonical_visual_pairs)
+        ]
 
     # Residual exposure: held-out Make Me a Hanzi phonetics that still occur at
     # any depth in a final training cluster. The narrower rule allows these, so

@@ -22,6 +22,7 @@ from sdmd.ids.pairs import (
     build_pilot_candidates,
     heldout_codepoints,
     novel_combinations,
+    pilot_split_audit,
     select_heldout_clusters,
     write_pilot_heldout,
 )
@@ -189,7 +190,59 @@ def test_novel_pairs_are_absent_at_every_depth() -> None:
     )
 
 
-def test_pilot_cli_honours_existing_exclusions(tmp_path, monkeypatch):
+def test_pilot_split_audit_reports_orientation_and_train_only_familiarity() -> None:
+    a, b, c, d, p, q, r, s, validation_only = map(ord, "甲乙丙丁可司工口文")
+    candidates = [
+        PilotCandidate(1, 1, a, p, 0, 1),  # train: A left, P right
+        PilotCandidate(2, 2, b, q, 1, 0),  # train: B right, Q left
+        PilotCandidate(3, 3, a, p, 0, 1),  # both familiar
+        PilotCandidate(4, 4, a, r, 0, 1),  # semantic only
+        PilotCandidate(5, 5, c, p, 0, 1),  # phonetic only
+        PilotCandidate(6, 6, d, s, 1, 0),  # neither
+        PilotCandidate(7, 7, validation_only, r, 0, 1),  # validation cannot provide support
+        PilotCandidate(8, 8, b, q, 1, 0),  # repeated phonetic in both-supported left stratum
+        PilotCandidate(9, 9, b, q, 1, 0),
+    ]
+    splits = {
+        1: "train", 2: "train", 3: "pilot_heldout", 4: "pilot_heldout",
+        5: "pilot_heldout", 6: "pilot_heldout", 7: "val_in",
+        8: "pilot_heldout", 9: "pilot_heldout",
+    }
+    novel = [(a, r, 0, 1), (c, s, 0, 1), (d, p, 1, 0)]
+    audit = pilot_split_audit(candidates, splits, novel)
+    assert audit["eligible_training_candidates_by_phonetic_side"] == {"left": 1, "right": 1}
+    assert audit["heldout_annotated_compounds_by_phonetic_side"] == {"left": 3, "right": 3}
+    assert audit["heldout_familiarity"] == {
+        "both": 3, "semantic_only": 1, "phonetic_only": 1, "neither": 1,
+    }
+    assert audit["heldout_familiarity_by_phonetic_side"] == {
+        "both": {"left": 2, "right": 1},
+        "semantic_only": {"left": 0, "right": 1},
+        "phonetic_only": {"left": 0, "right": 1},
+        "neither": {"left": 1, "right": 0},
+    }
+    assert audit["distinct_heldout_phonetics_by_familiarity_and_side"] == {
+        "both": {"left": 1, "right": 1},
+        "semantic_only": {"left": 0, "right": 1},
+        "phonetic_only": {"left": 0, "right": 1},
+        "neither": {"left": 1, "right": 0},
+    }
+    assert audit["novel_combinations_by_phonetic_side"] == {"left": 1, "right": 2}
+    assert audit["distinct_novel_phonetic_components_by_side"] == {"left": 1, "right": 2}
+    assert audit["distinct_novel_phonetic_components"] == 3
+
+
+@pytest.mark.parametrize(
+    ("selection_flags", "expected_pairs", "expected_ceiling"),
+    [
+        ([], {"木司", "火可"}, {"max_semantics": 20, "per_semantic": 5}),
+        (["--max-semantics", "1", "--per-semantic", "1"], {"木司"},
+         {"max_semantics": 1, "per_semantic": 1}),
+    ],
+)
+def test_pilot_cli_honours_existing_exclusions(
+    tmp_path, monkeypatch, selection_flags, expected_pairs, expected_ceiling,
+):
     import pyarrow as pa
     import pyarrow.parquet as pq
     from tools import select_pilot_pairs
@@ -216,11 +269,43 @@ def test_pilot_cli_honours_existing_exclusions(tmp_path, monkeypatch):
         "select_pilot_pairs", "--ids", str(ids), "--mmah", str(roles),
         "--unihan", str(unihan), "--sdf-meta", str(meta), "--out", str(exclusions),
         "--split-table", str(splits), "--novel-out", str(novel),
-    ])
+    ] + selection_flags)
     select_pilot_pairs.main()
     assert exclusions.read_text() == "# original audit\n"
     assert {
         row["semantic_component"] + row["phonetic_component"]
         for row in json.loads(novel.read_text())
-    } == {"木司", "火可"}
-    assert json.loads((tmp_path / "run/pilot_summary.json").read_text())["novel_combinations"] == 2
+    } == expected_pairs
+    summary = json.loads((tmp_path / "run/pilot_summary.json").read_text())
+    assert summary["novel_combinations"] == len(expected_pairs)
+    assert summary["novel_selection"] == {
+        "requested_ceiling": expected_ceiling,
+        "actual": {"semantic_components": len(expected_pairs), "combinations": len(expected_pairs)},
+    }
+    assert summary["eligible_training_candidates_by_phonetic_side"] == {"left": 0, "right": 2}
+    assert summary["heldout_annotated_compounds_by_phonetic_side"] == {"left": 0, "right": 0}
+    assert summary["heldout_familiarity"] == {
+        "both": 0, "semantic_only": 0, "phonetic_only": 0, "neither": 0,
+    }
+    assert summary["heldout_familiarity_by_phonetic_side"] == {
+        category: {"left": 0, "right": 0}
+        for category in ("both", "semantic_only", "phonetic_only", "neither")
+    }
+    assert summary["distinct_heldout_phonetics_by_familiarity_and_side"] == {
+        category: {"left": 0, "right": 0}
+        for category in ("both", "semantic_only", "phonetic_only", "neither")
+    }
+    assert summary["distinct_novel_phonetic_components_by_side"] == {
+        "left": 0, "right": len(expected_pairs),
+    }
+    assert summary["distinct_novel_phonetic_components"] == len(expected_pairs)
+
+
+@pytest.mark.parametrize("flag", ("--max-semantics", "--per-semantic"))
+def test_pilot_cli_requires_positive_selection_ceilings(monkeypatch, flag):
+    from tools import select_pilot_pairs
+
+    monkeypatch.setattr("sys.argv", ["select_pilot_pairs", "--sdf-meta", "unused.json", flag, "0"])
+    with pytest.raises(SystemExit) as error:
+        select_pilot_pairs.main()
+    assert error.value.code == 2

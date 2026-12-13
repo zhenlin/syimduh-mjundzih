@@ -15,6 +15,7 @@ from sdmd.ids.pairs import (
     build_pilot_candidates,
     heldout_codepoints,
     novel_combinations,
+    pilot_split_audit,
     select_heldout_clusters,
     write_pilot_heldout,
 )
@@ -29,7 +30,13 @@ def main() -> None:
     parser.add_argument("--out", type=Path, default=Path("data/processed/pilot_heldout.txt"))
     parser.add_argument("--split-table", type=Path, help="characters_v2.parquet for train-only novel pairs")
     parser.add_argument("--novel-out", type=Path, help="optional JSON output for novel role pairs")
+    parser.add_argument("--max-semantics", type=int, default=20, help="maximum semantic components to sample (default: 20)")
+    parser.add_argument("--per-semantic", type=int, default=5, help="maximum novel pairs per semantic component (default: 5)")
     args = parser.parse_args()
+    if args.max_semantics <= 0:
+        parser.error("--max-semantics must be positive")
+    if args.per_semantic <= 0:
+        parser.error("--per-semantic must be positive")
     if args.novel_out and not args.split_table:
         parser.error("--novel-out requires --split-table to identify training examples")
     for source in (args.ids, args.mmah):
@@ -68,6 +75,7 @@ def main() -> None:
     if cluster_splits is None:
         write_pilot_heldout(args.out, held_codepoints)
     unseen = []
+    split_audit = {}
     if cluster_splits is not None:
         unseen = novel_combinations(
             candidates,
@@ -75,7 +83,10 @@ def main() -> None:
             representatives,
             cluster_splits=cluster_splits,
             heldout_clusters=held_clusters,
+            max_semantics=args.max_semantics,
+            per_semantic=args.per_semantic,
         )
+        split_audit = pilot_split_audit(candidates, cluster_splits, unseen)
         if args.novel_out:
             args.novel_out.parent.mkdir(parents=True, exist_ok=True)
             args.novel_out.write_text(json.dumps([
@@ -87,7 +98,7 @@ def main() -> None:
                 }
                 for semantic, phonetic, semantic_side, phonetic_side in unseen
             ], ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    summary = json.dumps({
+    summary_data = {
         "parsed_characters": len(ids),
         "role_annotated_characters": len(annotations),
         "pilot_candidates": len(candidates),
@@ -96,7 +107,20 @@ def main() -> None:
         "heldout_codepoints": len(held_codepoints),
         "novel_combinations": len(unseen),
         "novel_combinations_requires_split_table": cluster_splits is None,
-    }, ensure_ascii=False, indent=2, sort_keys=True)
+    }
+    if cluster_splits is not None:
+        summary_data.update(split_audit)
+        summary_data["novel_selection"] = {
+            "requested_ceiling": {
+                "max_semantics": args.max_semantics,
+                "per_semantic": args.per_semantic,
+            },
+            "actual": {
+                "semantic_components": len({row[0] for row in unseen}),
+                "combinations": len(unseen),
+            },
+        }
+    summary = json.dumps(summary_data, ensure_ascii=False, indent=2, sort_keys=True)
     output_dir = default_output_dir(args.novel_out.parent if args.novel_out else args.out.parent)
     output_dir.mkdir(parents=True, exist_ok=True)
     (output_dir / "pilot_summary.json").write_text(summary + "\n", encoding="utf-8")

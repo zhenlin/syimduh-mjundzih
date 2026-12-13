@@ -41,6 +41,27 @@ def test_ids_fetch_normalises_metadata_and_preserves_source_provenance(tmp_path,
     assert (run_dir / "fetch_summary.json").read_bytes() == (external / "fetch_summary.json").read_bytes()
 
 
+def test_ids_normaliser_accepts_u_dash_supplementary_codepoints_and_rejects_non_scalars(tmp_path):
+    raw = tmp_path / "ids.txt"
+    output = tmp_path / "chise_ids.tsv"
+    raw.write_text(
+        ";; hand-written identifier fixture\n"
+        "U+6CB3\t河\t⿰氵可\n"
+        "U-00020000\t𠀀\t⿰亻乙\n"
+        "U-0000D800\tinvalid\t⿰一二\n"
+        "U-00110000\tinvalid\t⿰一二\n"
+        "U-0002GG00\tinvalid\t⿰一二\n",
+        encoding="utf-8",
+    )
+    rows = fetcher._normalise_ids([raw], output)
+    assert rows == 2
+    assert output.read_text(encoding="utf-8") == (
+        "codepoint\tchar\tids\n"
+        "U+6CB3\t河\t⿰氵可\n"
+        "U+20000\t𠀀\t⿰亻乙\n"
+    )
+
+
 def test_qieyun_files_stay_separate_and_concordance_is_atomic(tmp_path, monkeypatch):
     payloads = {
         "廣韻.csv": "字頭,小韻號\n東,22\n".encode(),

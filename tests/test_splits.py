@@ -236,3 +236,112 @@ def test_mm_held_out_phonetic_character_cluster_is_quarantined_as_phonetic_chara
     assert result.assignments[phonetic_cp] == "quarantine"
     assert result.clusters[phonetic_cp].family_tags == frozenset()
     assert result.quarantine_summary["clusters_by_cause"] == {"phonetic_character": 1}
+
+
+def test_visual_duplicate_quarantines_only_train_cluster_and_deduplicates_pairs():
+    population, phonetics = _paired_population()
+    options = dict(mm_phonetic=phonetics, pilot_path=None, audited_path=None)
+    baseline = build_split_assignments({}, population, **options)
+    evaluation_splits = {
+        "val_in", "test_in", "val_ood", "test_ood", "val_untagged",
+        "test_untagged", "test_strict", "pilot_heldout",
+    }
+    train_cp = next(cp for cp in population if baseline.assignments[cp] == "train")
+    eval_cp = next(
+        cp for cp in population
+        if baseline.assignments[cp] in evaluation_splits
+        and baseline.variant_cluster_ids[cp] != baseline.variant_cluster_ids[train_cp]
+    )
+    train_cluster = baseline.variant_cluster_ids[train_cp]
+    result = build_split_assignments(
+        {}, population,
+        visual_duplicates=[(train_cp, eval_cp), (train_cp, eval_cp)],
+        **options,
+    )
+    assert result.assignments[train_cluster] == "quarantine"
+    assert result.assignments[baseline.variant_cluster_ids[eval_cp]] == baseline.assignments[
+        baseline.variant_cluster_ids[eval_cp]
+    ]
+    assert all(
+        result.assignments[cid] == baseline.assignments[cid]
+        for cid in result.assignments if cid != train_cluster
+    )
+    assert result.quarantine_summary["clusters_by_cause"]["visual_duplicate"] == 1
+    assert result.quarantine_summary["visual_duplicate_pairs"] == [
+        f"U+{train_cp:04X},U+{eval_cp:04X}"
+    ]
+
+
+def test_visual_duplicate_quarantines_entire_variant_cluster(tmp_path):
+    train, train_variant, evaluation = 0x4E00, 0x4E01, 0x4E02
+    population = {train, train_variant, evaluation}
+    unihan = {train: {"kSimplifiedVariant": (f"U+{train_variant:04X}<T",)}}
+    pilot_path = tmp_path / "pilot.txt"
+    pilot_path.write_text(f"U+{evaluation:04X}\n", encoding="utf-8")
+    baseline = build_split_assignments(
+        unihan, population, pilot_path=pilot_path, audited_path=None,
+    )
+    assert baseline.variant_cluster_ids[train] == baseline.variant_cluster_ids[train_variant]
+    result = build_split_assignments(
+        unihan, population, visual_duplicates=[(train, evaluation)],
+        pilot_path=pilot_path, audited_path=None,
+    )
+    cluster_id = baseline.variant_cluster_ids[train]
+    assert result.assignments[cluster_id] == "quarantine"
+    assert result.assignments[baseline.variant_cluster_ids[train_variant]] == "quarantine"
+
+
+@pytest.mark.parametrize("pair_order", ["reversed", "stale"])
+def test_visual_duplicate_rejects_reversed_or_stale_pairs(pair_order):
+    population, phonetics = _paired_population()
+    options = dict(mm_phonetic=phonetics, pilot_path=None, audited_path=None)
+    baseline = build_split_assignments({}, population, **options)
+    train_cp = next(cp for cp in population if baseline.assignments[cp] == "train")
+    eval_cp = next(cp for cp in population if baseline.assignments[cp] in {"val_ood", "test_ood"})
+    pair = (eval_cp, train_cp) if pair_order == "reversed" else (0xFFFF, eval_cp)
+    with pytest.raises(ValueError, match="reversed|outside the population"):
+        build_split_assignments({}, population, visual_duplicates=[pair], **options)
+
+
+def test_visual_duplicate_quarantine_recomputes_residuals():
+    population, phonetics = _paired_population()
+    options = dict(mm_phonetic=phonetics, pilot_path=None, audited_path=None)
+    baseline = build_split_assignments({}, population, **options)
+    held_cp = next(cp for cp, split in baseline.assignments.items() if split == "test_ood")
+    component = ord(phonetics[held_cp])
+    population.add(0x7000)
+    components = {0x7000: {component}}
+    # Make the component carrier the explicitly reviewed training member.
+    initial = build_split_assignments({}, population, ids_components=components, **options)
+    held_cp = next(cp for cp, split in initial.assignments.items() if split == "test_ood")
+    component = ord(phonetics[held_cp])
+    components = {0x7000: {component}}
+    initial = build_split_assignments({}, population, ids_components=components, **options)
+    assert held_cp in initial.residual_ids_overlap
+    # The MM phonetic is a separate character; the visual pair can target any held-out item.
+    result = build_split_assignments(
+        {}, population, ids_components=components,
+        visual_duplicates=[(0x7000, held_cp)], **options,
+    )
+    assert held_cp not in result.residual_ids_overlap
+    assert result.quarantine_summary["residual_by_phonetic"] == {}
+
+
+def test_visual_duplicate_guard_rejects_orphaned_in_family_holdouts():
+    population = set(range(0x4E00, 0x4E0A))
+    unihan = {cp: {"kPhonetic": ("9000",)} for cp in population}
+    options = dict(pilot_path=None, audited_path=None)
+    baseline = build_split_assignments(unihan, population, **options)
+    eval_cp = next(
+        cp for cp, split in baseline.assignments.items() if split == "val_in"
+    )
+    pairs = [
+        (cp, eval_cp)
+        for cp, split in baseline.assignments.items()
+        if split == "train"
+    ]
+    assert pairs
+    with pytest.raises(ValueError, match="without a training cluster"):
+        build_split_assignments(
+            unihan, population, visual_duplicates=pairs, **options,
+        )
