@@ -13,7 +13,7 @@ See the [v2 architecture](docs/architecture-v2.md) and [technical specification]
 
 ## Status
 
-The automatic dataset splits are frozen. We chose [`exemplar-s2-latest`](docs/mandarin-reader.md#reader-chosen-for-the-pilot) for the pilot. On validation it ranks the primary Mandarin reading in its top five for 435 of 630 characters from familiar phonetic families and 181 of 683 from held-out families. The latter can still share written components with training glyphs. Test scoring awaits calibration of the curation thresholds and a frozen evaluation manifest. The hand-audited family split is empty and the generator pilot is still ahead.
+We chose [`exemplar-s2-latest`](docs/mandarin-reader.md#reader-chosen-for-the-pilot) on validation and completed the [locked reader evaluation](docs/reader-evaluation.md). Its top five included the primary Mandarin reading for 401 of 597 test characters from familiar phonetic families, 121 of 546 from held-out families and 622 of 1,103 without a family tag. The hand-audited split is empty. The next stage tests component roles and the controlled generation of new characters.
 
 The code of the 2021 prototype remains in the repository for reference. The [2021 prototype retrospective](docs/2021-prototype-retrospective.md) explains why it fell short.
 

@@ -117,7 +117,9 @@ The following paths are relative to the project root on the GPU host. The weight
 | Parent classifier | `runs/20261214-031352-s2-squeeze160-seed2/latest.pt` | `5ea71c8d10bcadc35d0aa4b83163c1e648c1b7afc5a6aa7bd1aaaa92bb1f9e9f` |
 | Validation comparison | `runs/20261214-072715-s2b2-comparison/validation.json` | `ad87fb59e0f1aaa4f2ba821df7ee3a0ff51d5979a9230fe94db0588feada51f1` |
 
-The comparison used the automatic split `g0-auto-1` with character table SHA-256 `46744efdaa6cdc65273f44513d53a0b3eee48706b88c438e2cb2a6c1df1d156b`. The test splits remain closed pending calibration of the curation thresholds on `val_in` and the [evaluation manifest freeze](./technical-specification-v2.md#selection-and-final-evaluation).
+The comparison used the automatic split `g0-auto-1` with character table SHA-256 `46744efdaa6cdc65273f44513d53a0b3eee48706b88c438e2cb2a6c1df1d156b`. We froze the reader, comparison and curation rule before the [single G1 test evaluation](./reader-evaluation.md). The chosen reader recovered 67.17% of primary readings in its top five on familiar families, 22.16% on held-out families and 56.39% on untagged glyphs.
+
+For the model-selected gallery, add the probabilities of the five highest-ranked syllables. Retain the glyph if their sum is at least `0.7940495014190674`. On familiar test families this retained 173 of 597 labelled glyphs, with at least one attested reading among the five for 158. [Coverage fell sharply on held-out families](./reader-evaluation.md#confidence-and-coverage). Keep unfiltered examples for comparison.
 
 ## Scope and implementation
 

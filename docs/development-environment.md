@@ -197,11 +197,34 @@ To include the hierarchical run in the same comparison, append `'pooled-hierarch
 
 For the component scaling comparison, also append `'pooled-scale=runs/<scale60>/best_val_in.pt'`, `'pooled-scale120=runs/<scale120>/best_val_in.pt'` and `'pooled-control120=runs/<control120>/best_val_in.pt'`. The control uses `--epochs 120` with the default zero centre offset.
 
-For the full ten-reader comparison, repeat the 160-epoch run with training seed `20261212` for the first seed. Fit the memory independently to both `best_val_in.pt` and `latest.pt` for each seed, reusing the fit above. Keep the original `pooled` and `slot-reading` entries. Include all four base checkpoints under the names `pooled-squeeze160-{s1,s2}-{best,latest}` and their four fitted counterparts under `exemplar-{s1,s2}-{best,latest}`. Use a separate `name=path` argument for each checkpoint.
+For the ten-reader comparison, repeat the 160-epoch run with training seed `20261212` for the first seed. Fit the memory independently to both `best_val_in.pt` and `latest.pt` for each seed, reusing the fit above. Keep the original `pooled` and `slot-reading` entries. Include all four base checkpoints under the names `pooled-squeeze160-{s1,s2}-{best,latest}` and their four fitted counterparts under `exemplar-{s1,s2}-{best,latest}`. Use a separate `name=path` argument for each checkpoint.
+
+The 22-checkpoint comparison also includes the three-language, primary-set and membership runs described above. For each, include the final and best validation classifiers and both corresponding Mandarin exemplar fits. Use the three-language baselines. The auxiliary-language fits are separate diagnostics.
 
 The resulting `validation.json` contains per-split metrics, the primary Mandarin top-five scores used for selection, the selected model, checkpoint paths and SHA-256 hashes, baseline results and inference settings. A null `selected_model` stops the comparison at validation. See [§4.4 of the specification](./technical-specification-v2.md#44-reading-evaluation-and-baselines-sdmdeval-toolseval_baselinespy-toolseval_readerpy) for the decision rule.
 
-After a successful selection, calibrate on `val_in`. Preserve the comparison report with the chosen settings in a non-empty `locked_thresholds` object as the frozen reader manifest. This is distinct from the earlier split manifest. For the single final pass use `tools.eval_reader --final --manifest 'runs/<freeze-reader>/manifest.json'` on the GPU host. This checks the split and all comparison checkpoints before scoring, writes `final.json` and preserves the validation choice. Empty test splits have zero support and null accuracy.
+### Freezing and evaluating a reader
+
+The pilot has used its one final pass. Use the saved [G1 results](./reader-evaluation.md) for this split. The procedure below describes how to run a new evaluation with fresh confirmation data.
+
+Choose the target any-attested top-five accuracy before calculating the cutoff. The pilot used 0.90. Supply the expected validation winner and the independently recorded SHA-256 of the complete validation report.
+
+```bash
+uv run python -m tools.remote run freeze-reader -- python -m tools.freeze_reader \
+  --validation 'runs/<comparison>/validation.json' --validation-sha256 '<sha256>' \
+  --expected-model '<selected-model>' --target-accuracy 0.90
+```
+
+The tool checks the selection, split and all checkpoint hashes. It saves the complete validation comparison with the chosen `locked_thresholds` in a new `manifest.json`. Keep this separate from the G0 split manifest. Verify the chosen reader, cutoff and retained counts in the pulled file. Record its SHA-256 before scoring.
+
+For the single final pass, use the same code on the host.
+
+```bash
+uv run python -m tools.remote run final-reader --no-push -- python -m tools.eval_reader \
+  --final --manifest 'runs/<freeze-reader>/manifest.json'
+```
+
+Check `final.json` against the recorded manifest hash. It contains the complete unfiltered comparison. For each test split, the selected reader's Mandarin `metrics.readability` also gives the number retained, coverage, hits and any-attested top-five accuracy at the locked cutoff. Empty test splits have zero support and null accuracy. Preserve the original choice regardless of the results.
 
 ### Probing phonetic families
 
