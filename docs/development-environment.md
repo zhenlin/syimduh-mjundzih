@@ -110,6 +110,8 @@ Check that only the approved training clusters moved to quarantine and that ever
 
 ## 6. Training the readers
 
+The [Mandarin reader guide](./mandarin-reader.md) describes the selected architecture. To rebuild it, use the frozen data and [160-epoch recipe](#reproducing-the-selected-mandarin-reader). The original pooled and spatial runs provide the comparison checkpoints.
+
 Keep the split manifest, character table, inventories and matching SDF cache together on the GPU host. The manifest's `split_sha256` is the SHA-256 of `characters_v2.parquet`. Replace `<freeze>` below with the run directory name containing the frozen manifest.
 
 Run each job separately and check its exit code before starting the next one.
@@ -118,6 +120,8 @@ Run each job separately and check its exit code before starting the next one.
 uv run python -m tools.remote run baselines -- python -m tools.eval_baselines --device cuda \
   --split-manifest 'runs/<freeze>/g0_manifest.json'
 ```
+
+### Original matched comparison
 
 Use the following command for each row in the table, replacing the run name and the two model flags. Keep the same seed, batch size, learning rate and budget across the runs.
 
@@ -132,9 +136,39 @@ uv run python -m tools.remote run profile-pooled -- python -m tools.train_reader
 | `pooled` | `--model pooled --supervision reading-only` |
 | `slot-reading` | `--model slot --supervision reading-only` |
 
-The structured reader (`--model slot --supervision structured`) is disabled, because its role targets come from a different typeface and do not match the glyphs ([specification §4.2](./technical-specification-v2.md#42-spatial-cross-attention-reading-predictor-sdmdmodelreaderpy)). `tools.train_reader` refuses structured supervision unless `--experimental-structured` is passed. Such an experiment also needs the role targets from `tools.build_localisation_targets`, of which only `data/processed/loc_targets.npz` is used by the optimiser.
+The structured reader (`--model slot --supervision structured`) is disabled, because its role targets come from a different typeface and do not match the glyphs ([specification §4.2](./technical-specification-v2.md#42-visual-encoders-and-reader-training)). `tools.train_reader` refuses structured supervision unless `--experimental-structured` is passed. Such an experiment also needs the role targets from `tools.build_localisation_targets`, of which only `data/processed/loc_targets.npz` is used by the optimiser.
 
 Check throughput and peak reserved memory against the 10 GB budget. For full training, remove `--profile-steps 50` and the `profile-` prefix. Each run writes `latest.pt` for resuming and `best_val_in.pt` for comparison. Resume with the same flags and `--resume 'runs/<run>/latest.pt'`. The optional `--reading-loss membership` comparison learns a bias per language.
+
+### Reproducing the selected Mandarin reader
+
+To use the existing model, see the [selected checkpoint and hashes](./mandarin-reader.md#reader-chosen-for-the-pilot). To reproduce the training, use the final checkpoint of the second seed. Profile the command below first by adding `--profile-steps 50` and using a separate run name. For the full run use the full 160-epoch schedule from the outset.
+
+```bash
+uv run python -m tools.remote run squeeze160-s2 -- python -m tools.train_reader \
+  --model pooled --supervision reading-only --languages mandarin \
+  --reading-loss set --mandarin-embedding learned --seed 20261213 \
+  --component-scale-px 12 8 --glyph-squeeze --epochs 160 \
+  --split-manifest 'runs/<freeze>/g0_manifest.json' --device cuda
+```
+
+Check that training completed all 160 epochs. Replace `<squeeze160-s2>` with that run's directory name. The selected [exemplar readout](./technical-specification-v2.md#exemplar-augmented-readout) was fitted to `latest.pt`. The classifier's `best_val_in.pt` comes from a different epoch.
+
+```bash
+uv run python -m tools.remote run exemplar-s2-latest -- python -m tools.fit_exemplar_readout \
+  --checkpoint 'runs/<squeeze160-s2>/latest.pt' \
+  --split-manifest 'runs/<freeze>/g0_manifest.json' --device cuda
+```
+
+The fit writes `exemplar_checkpoint.pt` and `fit_summary.json`. Check the split and parent hashes in the summary. For this split, expect 16,226 labelled training glyphs and 14,130 clusters. The fitter has its own seed. The visual training seed is in `training_summary.json`.
+
+### Other reader experiments
+
+For the language comparisons, repeat the pooled 160-epoch profile and training recipe with seed `20261212`. Replace `--languages mandarin` with `--languages cantonese`, `--languages middle_chinese` or `--languages mandarin cantonese middle_chinese`. Keep `--reading-loss set`. Fit a separate exemplar checkpoint for each requested head with `--variety` and the corresponding language name. All fits use the same frozen split manifest.
+
+Run `tools.eval_baselines` with `--languages mandarin cantonese middle_chinese` to obtain the corresponding validation baselines. Use the resulting file in `tools.eval_reader --compare`. Add `--diagnostic-only` for comparisons containing non-Mandarin monolingual checkpoints. Those comparisons report each reader on its own labelled rows and skip the Mandarin selector.
+
+For the regularised Mandarin comparison, keep the same seed and 160-epoch augmentation recipe. Replace the set loss with `--reading-loss primary-set` or `--reading-loss membership` and add `--ema-decay 0.995 --max-temperature 25 --post-pool-mlp` to both runs. Use the same flags when resuming. The [training specification](./technical-specification-v2.md#42-visual-encoders-and-reader-training) describes which weights are evaluated.
 
 For the hierarchical Mandarin comparison, repeat the pooled profile and full run with `--reading-loss hierarchical` and distinct run names. Keep the seed, data order, augmentation and optimiser schedule fixed. The [loss weights](./technical-specification-v2.md#41-structured-syllable-energy-head-sdmdmodelphonology_headpy) are recorded in the run configuration. The ordinary set likelihood remains the default.
 
@@ -148,28 +182,22 @@ To try [fixed 32-dimensional Mandarin vectors](./technical-specification-v2.md#4
 
 ### Comparing checkpoints
 
-Use the run directory names for the baseline report and the two trained checkpoints. The default comparison covers `val_in` and `val_ood`. Each named reader is also scored on the rows where phonetic copy has support.
+This comparison includes the original two readers, the selected base and its fitted memory. Substitute the directory names for the corresponding runs. The default comparison covers `val_in` and `val_ood`. Each named reader is also scored on the rows where phonetic copy has support.
 
 ```bash
 uv run python -m tools.remote run comparison -- python -m tools.eval_reader \
   --device cuda --baseline-results 'runs/<baselines>/baselines.json' --compare \
   'pooled=runs/<pooled>/best_val_in.pt' \
-  'slot-reading=runs/<slot-reading>/best_val_in.pt'
+  'slot-reading=runs/<slot-reading>/best_val_in.pt' \
+  'pooled-squeeze160-s2-latest=runs/<squeeze160-s2>/latest.pt' \
+  'exemplar-s2-latest=runs/<exemplar-s2-latest>/exemplar_checkpoint.pt'
 ```
 
 To include the hierarchical run in the same comparison, append `'pooled-hierarchical=runs/<hierarchical>/best_val_in.pt'`. Keep the original `pooled` entry as the reference.
 
 For the component scaling comparison, also append `'pooled-scale=runs/<scale60>/best_val_in.pt'`, `'pooled-scale120=runs/<scale120>/best_val_in.pt'` and `'pooled-control120=runs/<control120>/best_val_in.pt'`. The control uses `--epochs 120` with the default zero centre offset.
 
-To add the [exemplar-augmented readout](./technical-specification-v2.md#exemplar-augmented-readout) to a trained reader, fit it on the GPU host. The fit takes under a minute and writes `exemplar_checkpoint.pt` and `fit_summary.json`.
-
-```bash
-uv run python -m tools.remote run exemplar -- python -m tools.fit_exemplar_readout \
-  --checkpoint 'runs/<reader>/best_val_in.pt' \
-  --split-manifest 'runs/<freeze>/g0_manifest.json' --device cuda
-```
-
-Then append `'<name>-exemplar=runs/<exemplar>/exemplar_checkpoint.pt'` to the comparison alongside its base reader.
+For the full ten-reader comparison, repeat the 160-epoch run with training seed `20261212` for the first seed. Fit the memory independently to both `best_val_in.pt` and `latest.pt` for each seed, reusing the fit above. Keep the original `pooled` and `slot-reading` entries. Include all four base checkpoints under the names `pooled-squeeze160-{s1,s2}-{best,latest}` and their four fitted counterparts under `exemplar-{s1,s2}-{best,latest}`. Use a separate `name=path` argument for each checkpoint.
 
 The resulting `validation.json` contains per-split metrics, the primary Mandarin top-five scores used for selection, the selected model, checkpoint paths and SHA-256 hashes, baseline results and inference settings. A null `selected_model` stops the comparison at validation. See [§4.4 of the specification](./technical-specification-v2.md#44-reading-evaluation-and-baselines-sdmdeval-toolseval_baselinespy-toolseval_readerpy) for the decision rule.
 

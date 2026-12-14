@@ -6,14 +6,14 @@ A deep-learning and computational-phonology project that deliberately invents ne
 
 - **Glyphs** are represented as `128×128` clamped signed distance fields, generated with rectified flow matching and vectorised to SVG.
 - **Invention is staged.** A controlled pilot first combines known semantic and phonetic components in new ways (Regime A); end-to-end generation of unfamiliar shapes (Regime B) follows if the pilot succeeds.
-- **Readings** are ranked over valid whole syllables. Comparing pooled and spatial readers trained on glyphs and readings alone tests whether spatial processing helps. A reader supervised with component regions is on hold, because those regions come from a different typeface.
+- **Readings** come from a [Mandarin reader](docs/mandarin-reader.md) that learns from glyphs and their pronunciations. It combines a syllable classifier with a weighted vote from similar training characters. Both use the same visual representation.
 - **Evaluation** is automatic during development. It uses variant and phonetic-family holdouts, balanced component swaps, reconstruction of real compounds and fixed sampling budgets, and only validation data guide reader selection. Novelty is reported against the searched inventory, because a character missing there may still be attested elsewhere. Human judgement of the inventions waits until there is something substantial to show.
 
 See the [v2 architecture](docs/architecture-v2.md) and [technical specification](docs/technical-specification-v2.md) for the active design. The [tentative v3 research programme](docs/research-programme-v3.md) sets out possible follow-up experiments and their resource requirements.
 
 ## Status
 
-The automatic dataset splits are frozen. On the validation data, a reader that combines a trained glyph model with readings of similar training characters now passes the selection gate. It recovers the main Mandarin reading in its top five for about two thirds of characters from familiar phonetic families and a quarter from unseen ones. The held-out tests stay closed until that choice is frozen, and the generator pilot is still ahead. No hand-audited family list exists, so the strictest family test has no items.
+The automatic dataset splits are frozen. We chose [`exemplar-s2-latest`](docs/mandarin-reader.md#reader-chosen-for-the-pilot) for the pilot. On validation it ranks the primary Mandarin reading in its top five for 435 of 630 characters from familiar phonetic families and 181 of 683 from held-out families. The latter can still share written components with training glyphs. Test scoring awaits calibration of the curation thresholds and a frozen evaluation manifest. The hand-audited family split is empty and the generator pilot is still ahead.
 
 The code of the 2021 prototype remains in the repository for reference. The [2021 prototype retrospective](docs/2021-prototype-retrospective.md) explains why it fell short.
 

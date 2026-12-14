@@ -1,5 +1,7 @@
 # Architecture v2: hallucinating Chinese characters and plausible readings
 
+For a complete account of the reader selected for the pilot, see [How the Mandarin reader works](./mandarin-reader.md). This document also describes the longer-term design for generation and other language varieties.
+
 ## 1. Design principles and two creative regimes
 
 An authentic-feeling hallucinated Chinese character requires two properties simultaneously:
@@ -31,7 +33,7 @@ Regime B is also scored separately for inventive, well-formed shapes, even when 
 flowchart LR
     subgraph Phonology["Pillar 1: Sinitic phonological feature schema"]
         MC["Middle Chinese (Qieyun)\n(initial, rounding, division, class, rime, tone)"]
-        Mand["Mandarin\n(I, M, N, C, T)"]
+        Mand["Mandarin · onset, rime and tone features"]
         Cant["Cantonese\n(Jyutping)"]
         SX["Sino-Xenic (future)"]
     end
@@ -44,21 +46,24 @@ flowchart LR
         Flow --> Vec
     end
 
-    subgraph Read["Pillar 3: visual reader (frozen for curation)"]
-        Enc["ConvNeXt backbone"]
-        Pool["Global pooling"]
-        Slots["Slots: q_sem, q_phon, q_bg"]
-        Energy["Structured scores\nover syllables per variety"]
-        Enc -->|2D positions and Transformer| Slots --> Energy
-        Enc --> Pool --> Energy
+    subgraph Read["Pillar 3 · Mandarin reader selected for the pilot"]
+        Enc["ConvNeXt and global average pooling"]
+        Head["Learned syllable classifier"]
+        Memory["Training exemplars"]
+        Vote["Weighted vote of 50 neighbours"]
+        Rank["Mix probabilities and rank syllables"]
+        Enc --> Head --> Rank
+        Enc --> Vote
+        Vote -->|"votes and nearest similarity"| Rank
+        Memory --> Vote
     end
 
-    Phonology -.->|"feature schema only"| Flow
-    Phonology -.->|"feature schema only"| Energy
-    Vec --> Enc
+    Phonology -.->|"optional conditioning"| Flow
+    Mand -.->|"inventory and features"| Head
+    Vec -->|"render outline as SDF"| Enc
 ```
 
-Only inventories, feature definitions and indices are shared. The reader is frozen after validation and never shares trainable parameters with the generator. Its scores can guide curation. An independent test of the reader uses attested characters and controlled interventions. A separate test of the generator compares refinements with actual font glyphs.
+The diagram shows the planned generator and the selected reader. Only inventories, feature definitions and indices are shared. Before curation, freeze the reader and its thresholds. The generator never shares trainable parameters with the reader. The reader's scores can guide curation. An independent test of the reader uses attested characters and controlled interventions. A separate test of the generator compares refinements with actual font glyphs.
 
 ---
 
@@ -71,26 +76,27 @@ $$(\text{initial 母}, \text{rounding 呼}, \text{division 等}, \text{class 類
 
 The class field keeps distinctions such as 重紐 (彌 `明三A支平` vs 糜 `明三B支平`) that a bare rime would collapse. The source's position and homophone-group (小韻) identifiers are retained, and the join through `kSBGY` is verified on known entries before coverage is counted.
 
-- The first comparison uses Mandarin alone. If resources allow, add Cantonese and then Middle Chinese as auxiliary tasks, measuring gains on the same Mandarin examples. This tests whether comparative information helps distinguish phonetic series obscured by mergers, palatalisation or loss of entering-tone codas.
+- The selected reader uses Mandarin alone. A matched run added Cantonese and Middle Chinese supervision together. The shared encoder produced useful neighbours, but combining their votes with the classifier gave no clear gain on the same Mandarin validation glyphs. See the [reader comparison](./mandarin-reader.md#what-other-supervision-changed).
 - **At inference**: The reader produces a separate ranked list for each trained variety. These lists are presented as independent suggestions; nothing links a particular Middle Chinese reading to its Mandarin or Cantonese reflex (行 has five Mandarin readings, four Cantonese readings and four Guangyun positions in the local data, with no alignment between them). A coherent multi-variety entry would need a correspondence model learned on aligned readings that allows exceptions and missing reflexes, and is evaluated on whole tuples; this is an extension, not part of the core design. For a modern invention, a Middle Chinese reading is a historical analogue, not a claim about history.
 - Sino-Japanese, Sino-Korean and Sino-Vietnamese readings are a possible future extension and have no task in the current specification.
 
 ### 3.2 Structured scores over valid syllables (replacing independent marginals)
 Instead of five independent softmax heads, probability mass is restricted to the finite inventory $\mathcal{S}_L$ of syllables attested in variety $L$ (about 1,540 tonal Mandarin syllables in the local Unihan readings, including syllabic nasals, or roughly 3,800 Middle Chinese homophone groups).
 
-Each syllable $s$ is scored against the visual phonetic representation $z_{\text{phon}}(x)$ through a structured phonological embedding $e(s)$:
+The **classifier branch** compares the visual representation $z_{\text{phon}}(x)$ with one learned vector $e(s)$ per syllable. The Mandarin features $F$ are the initial, its place and manner, the medial, nucleus, coda, complete rime and tone. A learned syllable-specific correction captures patterns that the shared terms miss.
 
-$$e(s) = \operatorname{LayerNorm}\Big(E_{\text{init}}[I_s] + E_{\text{med}}[M_s] + E_{\text{nuc}}[N_s] + E_{\text{coda}}[C_s] + E_{\text{tone}}[T_s] + E_{\text{rime}}[M_s, N_s, C_s] + E_{\text{syll}}[s]\Big)$$
+$$e(s) = \operatorname{LayerNorm}\left(\sum_{f \in F} E_f[f(s)] + E_{\text{syll}}[s]\right)$$
 
-$$P(s \mid x) = \operatorname{softmax}_{s \in \mathcal{S}_L}\big(\kappa \cos(z_{\text{phon}}(x), e(s))\big)$$
+$$P_{\text{base}}(s \mid x) = \operatorname{softmax}_{s \in \mathcal{S}_L}\big(\kappa \cos(z_{\text{phon}}(x), e(s))\big)$$
 
-Properties:
-1. **Sharing across *xiesheng* alternations**: The additive feature terms (optionally decomposed further by place and manner) share statistical strength across related syllables (such as `咼`: `guō / guā / huò / wō`).
+This is the distribution used to train the visual network. The [selected reader](#5-reading-by-classification-and-analogy) softens these scores and combines them with an exemplar vote at inference.
+
+1. **Sharing across *xiesheng* alternations**: The additive feature terms share statistical strength across related syllables (such as `咼`: `guō / guā / huò / wō`).
 2. **Phonotactic validity and multimodality**: A single softmax over $\mathcal{S}_L$ only ever proposes syllables attested in the inventory, and it represents competing readings (e.g. 55% `dì`, 30% `tì`, 15% `shì`) without averaging their parts into an impossible syllable.
-3. **Open-vocabulary scoring**: Because $e(s)$ is built from features, any feature tuple can be scored, including syllables outside the inventory (§6, workflow 2), by setting $E_{\text{syll}} = 0$ and adding the query and its foils to the candidate set.
-4. **Polyphonic characters (`多音字`)**: For a character with attested readings $R(x) \subset \mathcal{S}_L$, the default loss is the set likelihood $-\log \sum_{s \in R(x)} P(s \mid x)$. It is satisfied equally by putting all mass on one attested reading or by spreading it over all of them, so it suits proposing *a* plausible reading but cannot learn usage frequencies or guarantee recall of alternatives. Evaluation therefore reports primary-reading accuracy, any-attested accuracy and set recall separately. If recall of all readings matters, a membership objective (independent per-syllable probabilities) or explicit reading weights (e.g. from `kHanyuPinlu` where available) can be trained instead; uniform weighting is a modelling assumption, not a fact about the data.
+3. **Open-vocabulary scoring.** The classifier can separately score an explicit feature tuple outside the inventory by omitting the syllable correction. The exemplar memory has no entry for such a syllable. The proposed gap experiment in §6 therefore needs a separate classifier comparison.
+4. **Polyphonic characters (`多音字`)**: For a character with attested readings $R(x) \subset \mathcal{S}_L$, the default loss is the set likelihood $-\log \sum_{s \in R(x)} P_{\text{base}}(s \mid x)$. It is satisfied equally by putting all mass on one attested reading or by spreading it over all of them, so it suits proposing *a* plausible reading but cannot learn usage frequencies or guarantee recall of alternatives. Evaluation therefore reports primary-reading accuracy, any-attested accuracy and set recall separately. If recall of all readings matters, a membership objective (independent per-syllable probabilities) or explicit reading weights (e.g. from `kHanyuPinlu` where available) can be trained instead; uniform weighting is a modelling assumption, not a fact about the data.
 
-5. **Phonological near misses.** An optional Mandarin experiment adds credit for matching the syllable without tone, then the initial's place of articulation and the full rime, then the rime alone. Each term sums probabilities from the original syllable distribution. The model receives no family annotations. Retrieval of relatives among the nearest training glyphs in the learned representation is a separate diagnostic of what the reader learned.
+5. **Phonological near misses.** An optional Mandarin experiment adds credit for matching the syllable without tone, then the initial's place of articulation and the full rime, then the rime alone. Each term sums probabilities from the original syllable distribution. This alternative loss uses no family annotations. The selected reader uses the ordinary set likelihood.
 
 6. **Fixed Mandarin distances.** The optional compact reader projects the visual representation into 32 dimensions. Its syllable vectors are fixed. Cosine distance counts differences in onset, rime and tone with total weights of 3/8, 4/8 and 1/8 respectively. This tests whether an explicit phonological similarity measure helps the reader. The weights are modelling choices. They encode neither perceived similarity ratings nor how often speakers use a syllable.
 
@@ -120,36 +126,26 @@ A successful refinement pilot justifies a small Regime B trial without the layou
 
 ---
 
-## 5. Pillar 3: 2D spatial cross-attention reading predictor
+## 5. Reading by classification and analogy
 
-Three matched Mandarin experiments use the same glyphs, augmentation, syllable inventory, training budget and seed. At inference each model receives only a glyph. The structured reader is disabled for now: its component regions come from Make Me a Hanzi outlines in a Kaiti typeface, which differ in proportion and stroke shape from the Source Han Sans glyphs ([specification §4.2](./technical-specification-v2.md#42-spatial-cross-attention-reading-predictor-sdmdmodelreaderpy)). The minimum comparison therefore has two readers.
+The reader selected on validation for Regime A is a **pooled convolutional network with an exemplar memory**. It takes the glyph alone and returns a distribution over 1,540 tonal Mandarin syllables. [How the Mandarin reader works](./mandarin-reader.md) follows one prediction through the entire model and reports the validation comparison.
 
-| Reader | Training targets | Question |
-| --- | --- | --- |
-| Pooled CNN | Readings only | How far does global pooling suffice? |
-| Spatial slots | Readings only | Does the spatial architecture help without structural targets? |
-| Spatial slots (disabled) | Readings plus structural targets | How much do annotations and occupancy supervision add? |
+1. **Learn a visual representation.** Train a ConvNeXt-style encoder and the syllable classifier in §3.2 together on attested reading sets. Vary component proportions and sometimes squeeze the whole glyph horizontally. After 160 epochs, keep the final weights fixed. Global average pooling of the projected 16 × 16 feature grid yields one 256-dimensional vector per glyph.
+2. **Store examples.** Run the encoder on clean training glyphs. Each labelled variant cluster contributes one visual vector and one distribution over its members' readings. Distinct families can support the same syllable in different parts of the visual space.
+3. **Combine the evidence.** Compare a query vector with the training vectors and let the 50 closest vote, weighted by cosine similarity. Mix this vote with the softened classifier distribution. The closest match sets the memory weight. The [fitting procedure](./technical-specification-v2.md#exemplar-augmented-readout) uses training family annotations to form comparison groups. Prediction uses no annotations.
+4. **Select and evaluate.** Use primary Mandarin top-five accuracy on validation, with familiar families taking priority. Lock the comparison, thresholds and settings before testing. See [specification §4.4](./technical-specification-v2.md#selection-and-final-evaluation).
 
-The second comparison holds the spatial model fixed. In the reading-only condition the designated reading slot is trained through syllable prediction. The other slot names describe design intentions. The model receives no semantic, radical, stroke, occupancy or localisation loss. Comparing these readers tests learning from glyph–reading associations. General visual pretraining is a [tentative v3 question](./research-programme-v3.md).
+The original matched experiment compared global pooling with a Transformer and three competitive attention slots. The pooled model performed better on both validation splits. The slot reader remains available for comparison. Structural supervision is disabled because its component regions come from a different typeface. The selected reader has no attention maps, component classifier or auxiliary language heads.
 
-1. **Backbone and training regimen**:
-   - A compact ConvNeXt-style backbone (stride-4 stem, stages at `32×32` and `16×16`) operating on `128×128` SDFs, retaining a `16×16` spatial feature map, with 2D positional encodings and a small Transformer over the 256 tokens.
-   - Standard initialisation, LayerNorm, AdamW (fused, cosine annealing, `bfloat16` autocast), and no premature rank-rollback check.
-2. **Three competitive slots**: Learned queries $q_{\text{sem}}$ (semantic component), $q_{\text{phon}}$ (phonetic component) and $q_{\text{bg}}$ (background sink) compete for the `16×16` tokens with Slot-Attention normalisation across slots.
-   - $z_{\text{phon}}$ feeds the structured syllable scores for each variety.
-   - In the structurally supervised condition, $z_{\text{sem}}$ is supervised with the semantic component identity where Make Me a Hanzi provides one.
-   - The Unihan indexing radical (`kRSUnicode`) and total strokes are predicted from globally pooled features, not from $q_{\text{sem}}$: the indexing radical is a dictionary convention, not necessarily the semantic component. In 錦, Unihan indexes radical 167 (金), whereas the traditional analysis treats 金 as phonetic and 帛 as semantic.
-   - Where Make Me a Hanzi stroke-to-component matches give component regions, they supervise slot localisation on part of the data and evaluate it on the rest.
-3. **Test role and position separately.** In matched triples, change only the phonetic or only the semantic component. Match changed ink and area. A reader that reacts only to the right side could win about nine in ten comparisons in the provisional pilot. Report each orientation separately, give both equal weight and compare with fixed-side rules. Check whether the new sound cue attracts probability. Insufficient support on either side leaves the role question unresolved. Attention maps stay diagnostic until the test passes.
-4. **Choose the reader on validation data.** Compare with marginal frequencies, visual neighbours, the pooled CNN and privileged baselines given a family key or annotated phonetic. Freeze the choice, thresholds and contrasts before opening the tests. See [specification §4.4](./technical-specification-v2.md#44-reading-evaluation-and-baselines-sdmdeval-toolseval_baselinespy-toolseval_readerpy).
+To test whether the reader recognises the phonetic role, use [matched component swaps](./technical-specification-v2.md#balanced-role-swaps). Change just the phonetic or just the semantic component and match the amount of altered ink. Evaluate each orientation separately and give them equal weight. A preference for one side can otherwise look like sensitivity to the phonetic role.
 
 ### 5.1 Splits that measure transfer rather than leakage
 - **Variant clusters**: characters linked by `kSimplifiedVariant`, `kTraditionalVariant`, `kZVariant`, `kSemanticVariant` or `kSpecializedSemanticVariant` are locked to the same split. Omitting the semantic-variant fields leaves 1,737 cross-cluster pairs in BMP and Extension A, including 爲/為, 峯/峰, 裏/裡 and 衆/眾.
 - **Phonetic families**: every candidate family tag (Make Me a Hanzi phonetic, `kPhonetic`, `kGSR`, `kFenn`) is kept with its source. A single primary key fragments families (the 26 characters of the `咼` demonstration fall into 14 under one key, 3 under another and 9 with no key), while the transitive closure over all tags merges about 9,100 clusters into one giant family, so neither is used alone.
   - **Automatic out-of-family split**: held out by primary key, with *quarantine*: training excludes any cluster that shares any tag with a held-out cluster, that is the held-out phonetic character itself, or whose own decomposition writes the held-out phonetic outside its semantic role. Without quarantine, 83% of held-out clusters share a tag with training clusters. Quarantine costs about 15% of clusters.
-  - **Strict out-of-family split**: audited families with verified membership, under the same exclusion rule.
+  - **Strict out-of-family split.** The same exclusion rule applies to hand-audited families. This list is currently empty, so strict performance is unmeasured.
   - **Within-family split**: unseen characters of families seen in training, the main regime for new coinages.
-  - **Unannotated characters** (no family tag) form their own split and are not described as out-of-family, since many share phonetics with training characters.
+  - **Unannotated characters.** Separate validation and test samples cover clusters without family tags. Other untagged clusters can enter training and memory. Even with quarantine, a glyph from a held-out family can share a written component with a training example. The automatic split measures transfer across recorded family boundaries.
 
 ---
 
@@ -162,14 +158,14 @@ The second comparison holds the spatial model fixed. In the reading-only conditi
 4. **Model confidence.** Calibrate top-five syllable mass and rime entropy on within-family validation glyphs. Even a confident suggestion can be wrong.
 5. **Output.** The *inventive* gallery contains candidates that clear the reference and shape checks. The *readable* subset also clears the reader-confidence thresholds. Label this subset as model-selected. Show only available reading heads and overlays.
 
-### Workflow 2: phonology-conditioned coinage (accidental gaps)
+### Workflow 2: proposed phonology-conditioned coinage (accidental gaps)
 Train the flow model with **classifier-free guidance** on `(e(s), radical)`, dropping the phonological condition with probability 0.20, the radical with probability 0.20, and both together with probability 0.10. The generator's embedding of $e(s)$ is its own; it shares only the feature schema with the reader.
 - **Query types**, defined per variety, inventory and tone and generated from the computed inventory rather than written by hand:
   1. attested syllables in the inventory;
   2. attested syllables held out from conditioning during training (their characters are trained with the null condition);
   3. unattested combinations of known features, i.e. accidental gaps such as Mandarin `duāng` (absent in every tone locally) or the tonal gap `fō` (only `fó` is attested). `ruá`, `kēi` and `biáng` are attested and are not gaps.
   During training the whole per-syllable residual $E_{\text{syll}}$ is sometimes removed, so feature-only embeddings are in distribution.
-- **Evaluation**: the frozen reader scores each candidate on the full syllable, with the query added to the candidate set by open-vocabulary scoring, and ranks it against matched foils, including same-rime competitors (for `duāng`: `guāng`, `huáng`, `duān`, …). Rime agreement alone does not count as success. Test the requested radical separately when the selected reader has a trained radical head.
+- **Evaluation.** Use the frozen classifier's feature-based scores separately from the inventory-only mixture. Rank the full query syllable against matched foils, including same-rime competitors (for `duāng`: `guāng`, `huáng`, `duān`, …). Rime agreement alone does not count as success. Test the requested radical separately when the selected reader has a trained radical head.
 
 ### Success criteria
 

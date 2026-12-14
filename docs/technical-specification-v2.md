@@ -4,6 +4,8 @@ This document specifies the data schemas, tensor conventions, module interfaces,
 
 ---
 
+For a worked explanation of the selected model, see [How the Mandarin reader works](./mandarin-reader.md). The [visual encoder](#42-visual-encoders-and-reader-training), [syllable head](#41-structured-syllable-energy-head-sdmdmodelphonology_headpy) and [exemplar readout](#exemplar-augmented-readout) together define the pilot reader.
+
 ## 1. Conventions and repository layout
 
 ### 1.1 Coordinate, tensor, and device conventions
@@ -39,8 +41,9 @@ syimduh-mjundzih/
 │   │   ├── device.py               # Portable cuda/mps/cpu, AMP and profiling helpers
 │   │   ├── positional.py           # 2D sinusoidal and timestep Fourier embeddings
 │   │   ├── phonology_head.py       # SyllableInventoryEmbedder & StructuredSyllableHead
-│   │   ├── pooled_reader.py        # Baseline: same backbone, global pooling, same head
-│   │   ├── reader.py               # SpatialPhonologyReader (ConvNeXt + 3-slot cross-attn)
+│   │   ├── pooled_reader.py        # Global pooling for the selected reader and pooled baseline
+│   │   ├── reader.py               # Shared ConvNeXt backbone, losses and spatial alternative
+│   │   ├── exemplar_reader.py      # Weighted training examples and classifier mixture
 │   │   ├── flow_unet.py            # 3-channel conditional SDFRectifiedFlowUNet + EMA
 │   │   └── flow_sampler.py         # Euler/Heun ODE solver, CFG, inversion, slerp morphing
 │   ├── eval/
@@ -71,7 +74,8 @@ syimduh-mjundzih/
 │   ├── sdf_roundtrip_report.py     # Topology and boundary report for the SDF round trip
 │   ├── eval_baselines.py           # Runs the reading baselines on the frozen splits
 │   ├── build_localisation_targets.py  # Builds 16x16 component localisation targets
-│   ├── train_reader.py             # Trains the pooled baseline or SpatialPhonologyReader
+│   ├── train_reader.py             # Trains a pooled or spatial reader
+│   ├── fit_exemplar_readout.py     # Fits a training-only memory to a fixed checkpoint
 │   ├── eval_reader.py              # Evaluates readers by split and ablation
 │   ├── eval_role_swap.py           # Runs the role-swap test on a frozen reader
 │   ├── build_refiner_pairs.py      # Builds (naive paste SDF, true SDF) pairs (Regime A)
@@ -110,7 +114,7 @@ All training is sized for a single consumer **RTX 3060** (Ampere `GA106`, `sm_86
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | SDF cache build (CPU-bound) | — | — | 29,868 glyphs | — | 5–20 min |
 | Pooled reading baseline | ~2.5M | 256 | 60 epochs | ~3.5 GB | 0.3–1 h |
-| Reading predictor | ~5M | 256 | 60 epochs | ~5 GB | 0.5–1.5 h |
+| Spatial reader comparison | ~5M | 256 | 60 epochs | ~5 GB | 0.5–1.5 h |
 | Layout refiner (Regime A pilot, from scratch) | ~12M | 64 | 30k steps | 3–5 GB | 2–4 h |
 | Unconditional generator pilot (Regime B) | ~12M | 64 | 20k steps | 3–5 GB | 1.5–3 h |
 | Unconditional generator full run | ~12M | 64 | 120k steps | 3–5 GB | 8–14 h (overnight) |
@@ -118,7 +122,9 @@ All training is sized for a single consumer **RTX 3060** (Ampere `GA106`, `sm_86
 | IDS tree LM (after the pilot) | ~3.5M | 256 | 30 epochs | < 1.5 GB | < 0.5 h |
 | Gallery sampling (256 candidates, 32 Heun steps, CFG) | — | 64 | — | < 2 GB | 1–5 min |
 
-**Minimum run.** Reuse the cache. Profile 50 steps per configuration, then run the two enabled Mandarin readers in §4.4 serially, with one seed. The structured reader is disabled (§4.2). The table implies about 0.8–2.5 GPU-hours for these readers together before profiling. Reuse their checkpoints for interventions. If the validation gate passes, train one layout refiner (up to 30k steps) and evaluate up to 100 new pairs. This is a complete pilot. Log examples seen, steps, throughput, peak reserved memory, GPU-hours and seed. A single seed supports an exploratory result only.
+**Reader budget.** The two 60-epoch runs above give the original matched comparison. The selected reader uses a separate 160-epoch pooled run with stronger augmentation followed by a training-only exemplar fit. On the reference GPU these steps took about 27 minutes and 13 seconds respectively, peaking at 3.44 GB and 0.85 GB reserved. The [run guide](./development-environment.md#reproducing-the-selected-mandarin-reader) gives the commands.
+
+**Minimum pilot.** Reuse the cache and compatible checkpoints. Profile 50 steps per new training configuration and run one job at a time. The structured reader is disabled (§4.2). After validation selection and the reader freeze, use the matched controls for interventions, train one layout refiner (up to 30k steps) and evaluate up to 100 new pairs. Log examples seen, steps, throughput, peak reserved memory, GPU-hours and seed. A single seed supports an exploratory result only.
 
 Longer runs are ceilings. Extend one comparison at a time when it answers a remaining question and measured resources permit. Resume a pilot towards its total step limit. Avoid a grid of languages, auxiliary losses, model sizes and seeds. The full unconditional and conditional runs, IDS model and human studies are optional.
 
@@ -208,7 +214,7 @@ Attested syllables such as `ruá`, `kēi` and `biáng` never appear in a gap lis
      The builder reports the residual exposure: out-of-family clusters whose phonetic still occurs in some training cluster at a greater depth or in the semantic role (373 of 945 in the provisional build). Read out-of-family results with this exposure in mind.
    - **Within-family (`val_in`, `test_in`)**: within each remaining key with $k \ge 3$ clusters, hold out $\lfloor 0.10 k \rfloor$ clusters (or 1 cluster with probability $0.10 k$ when $3 \le k < 10$) for `val_in` and similarly for `test_in`, keeping at least 1 cluster in `train`.
    - **Unannotated (`val_untagged`, `test_untagged`)**: 10% and 10% of clusters with no family tag. They are reported separately and are not described as out-of-family, because many share phonetics with training characters.
-   - **Strict out-of-family (`test_strict`)**: whole families from a checked-in, hand-audited list `data/families_audited.csv` (`family_id, phonetic_char, member_codepoints, source, notes`), under the same quarantine rule. It starts small (about 50 families) and grows over time.
+   - **Strict out-of-family (`test_strict`)**: whole families from a checked-in, hand-audited list `data/families_audited.csv` (`family_id, phonetic_char, member_codepoints, source, notes`), under the same quarantine rule. The current list contains only the header. Report zero support and leave strict accuracy unmeasured.
    - All remaining clusters are `train`.
 4. **Row schema (`characters_v2.parquet`)**:
    - `codepoint: int32`, `char: str`, `glyph_cache_idx: int32`
@@ -217,6 +223,7 @@ Attested syllables such as `ruá`, `kēi` and `biáng` never appear in a gap lis
    - `mandarin_syll_idxs: list[int32]` (all readings from `kMandarin` $\cup$ `kHanyuPinyin`), `mandarin_primary_idx: int32` (first `kMandarin` reading, `-1` if none)
    - `cantonese_syll_idxs: list[int32]`, `mc_syll_idxs: list[int32]`, `mc_status: str` (§2.3)
    - `mmah_type: str | null`, `mmah_semantic: str | null`, `mmah_phonetic: str | null`
+   - `ids_components: list[int32]` (union of component codepoints over all decomposition depths in the cluster)
    - Every task has its own mask in the batch (`*_mask`); partially labelled rows are kept, never dropped.
 5. **Summary (`data/processed/split_summary.json`)**: clusters and codepoints per split; label coverage per task and split; Middle Chinese status counts per split; quarantine size and causes; residual exposure by phonetic; and the split of every `咼` demonstration character.
 6. **Pre-freeze audit.** Check variant and family exclusions. Keep test labels and test performance out of these decisions.
@@ -275,11 +282,12 @@ Each language $L$ has an inventory tensor `feat_table` of shape `(|\mathcal{S}_L
   - Use the same mapping for inventory entries and explicit queries. There is no learned identity residual or frequency term. Ordinary prediction stays within the attested inventory. Other languages keep their learned embeddings.
 - `StructuredSyllableHead`:
   - When the visual and embedding widths differ, replace $z_{\text{phon}}$ in the score below with a learned affine projection (256 to 32 for compact Mandarin). Inventory and candidate scores share the projection. The reader still returns the original 256-dimensional visual features.
-  - Computes scaled cosine / bilinear logits with learnable log-temperature $\log \kappa$ (initialised to $\log 10.0$, clamped to $\kappa \le 50$):
+  - Computes scaled cosine logits with learnable log-scale $\log \kappa$ (initialised to $\log 10.0$, clamped to $\kappa \le 50$):
     $$\operatorname{logit}(s \mid x) = \kappa \cdot \frac{z_{\text{phon}}(x)}{\|z_{\text{phon}}(x)\|_2} \cdot \frac{e(s)}{\|e(s)\|_2}$$
   - **Multi-reading marginal NLL loss**: Given padded target reading index tensor `targets` of shape `(B, R_max)` (padded with `-1`) and boolean `has_label` mask `(B,)`:
     $$\mathcal{L}_L(x) = -\log \sum_{s \in R(x)} P(s \mid x) = -\operatorname{logsumexp}_{s \in R(x)}\!\big(\log P(s \mid x)\big)$$
-    averaged over annotated examples (`has_label == True`), plus weight decay `1e-2` on `E_syll`. This set likelihood is satisfied by any distribution of mass within $R(x)$: it proposes a plausible reading but neither learns reading frequencies nor guarantees recall of all readings.
+    averaged over annotated examples (`has_label == True`), plus `1e-2` times the mean of the squared entries of `E_syll`. The optimiser also applies its usual weight decay. This set likelihood is satisfied by any distribution of mass within $R(x)$: it proposes a plausible reading but neither learns reading frequencies nor guarantees recall of all readings.
+  - **Optional primary-anchored set loss** (`--reading-loss primary-set`). For a Mandarin row with primary reading $p$, use $0.5\,\mathcal L_{\mathrm{set}}(x)-0.5\log P(p\mid x)$. For a Mandarin row without a primary and for all Cantonese and Middle Chinese rows, use the full set loss. Combine terms per character before averaging over labelled rows. Apply the residual penalty once.
   - **Optional hierarchical Mandarin loss** (`--reading-loss hierarchical`). The same distribution over valid tonal syllables supplies four nested matching criteria. For a projection $g$, define
     $$A_g(x)=\{s\in\mathcal S_{\mathrm{mand}}:\exists r\in R(x),\ g(s)=g(r)\},\qquad
     L_g(x)=-\log\sum_{s\in A_g(x)} P(s\mid x).$$
@@ -291,16 +299,19 @@ Each language $L$ has an inventory tensor `feat_table` of shape `(|\mathcal{S}_L
     At zero cosine similarity the initial expected number of positive readings is $K/(K+1)$. Summing over the inventory keeps a positive reading's gradient from shrinking by a factor of $K$. Compute the bias addition and loss in float32. Ignore padding and count repeated indices once. Apply the same residual penalty as for set likelihood. The default set objective, raw cosine scores and open-vocabulary ranking remain unchanged.
   - **Open-vocabulary scoring**: `score_candidates(z_phon, feature_tuples) -> FloatTensor[B, K]` scores arbitrary feature tuples with the same temperature, so a query outside the inventory and its foils can be ranked together with, or instead of, the inventory (§5.4).
 
-### 4.2 Spatial cross-attention reading predictor (`sdmd/model/reader.py`)
-`SpatialPhonologyReader` (~5M parameters, ~1.2 GFLOP per forward pass; sized for the RTX 3060 per §1.3):
-1. **Backbone**:
+### 4.2 Visual encoders and reader training
+
+**Selected configuration.** The base model is `PooledPhonologyReader` with reading-only supervision, learned 256-dimensional Mandarin embeddings and the set likelihood (§4.1). Train for 160 epochs with `--component-scale-px 12 8 --glyph-squeeze`. Use the final epoch of seed `20261213` as the parent of the [exemplar readout](#exemplar-augmented-readout). This configuration has no Transformer, slot attention or auxiliary heads.
+
+1. **Shared backbone** (`GlyphBackbone` in `sdmd/model/reader.py`)
    - Stem: `Conv2d(1, 32, kernel_size=3, stride=2, padding=1)` + GELU + `Conv2d(32, 64, kernel_size=3, stride=2, padding=1)` + LayerNorm (`128×128 → 32×32`). The stride-4 stem trades resolution for cost; if reading accuracy saturates early, compare a stride-2 stem in the pooled baseline before enlarging the reader.
    - Stage 1: 2 ConvNeXt blocks at `C = 64, 32×32` (`7×7` depthwise conv → LayerNorm → `64 → 256 → 64` inverted bottleneck with GELU + DropPath `0.05`).
    - Downsample: LayerNorm + `Conv2d(64, 192, kernel_size=2, stride=2)` (`32×32 → 16×16`).
    - Stage 2: 6 ConvNeXt blocks at `C = 192, 16×16` (DropPath linearly increasing to `0.1`).
    - Token projection: `Linear(192, 256)`.
-   - The pooled baseline (`sdmd/model/pooled_reader.py`) shares this backbone and replaces everything below with global average pooling into the same heads.
-2. **2D position-aware 3-slot competitive cross-attention**:
+   - For input `[B,1,128,128]` the projected tokens have shape `[B,256,256]`. The pooled reader (`sdmd/model/pooled_reader.py`) takes the mean along the token axis. The resulting `[B,256]` tensor is both `pooled` and `z_phon`. Both the classifier and the exemplar search use this vector.
+   - With the optional `--post-pool-mlp`, apply LayerNorm, a 256-to-256 affine map, GELU and dropout with probability 0.2 to the pooled vector. The result replaces `z_phon` for both classification and retrieval. The original mean remains available as `pooled`.
+2. **Spatial alternative** (`SpatialPhonologyReader` in `sdmd/model/reader.py`)
    - Add fixed 2D sinusoidal positional embeddings (`dim = 256`) to the flattened `N = 256` (`16×16`) spatial tokens $F \in \mathbb{R}^{B \times 256 \times 256}$, followed by a 2-layer Transformer self-attention block (`d_model = 256`, `4` heads, MLP width `1024`, `F.scaled_dot_product_attention`) over the 256 spatial tokens so global structural context (`⿰` vs `⿱` vs `⿴`) is integrated before slot pooling.
    - Define 3 learned query vectors $Q = [q_{\text{sem}}, q_{\text{phon}}, q_{\text{bg}}] \in \mathbb{R}^{3 \times 256}$ (`4` heads, head dim `64`).
    - **Competitive slot attention**: compute dot-product affinities $A \in \mathbb{R}^{B \times H \times 3 \times 256}$, normalise with softmax *across the 3 slots* at each spatial location so `semantic`, `phonetic` and `background` partition the `16×16` canvas, then weight-normalise along the 256 tokens (standard Slot Attention update, 2 refinement iterations with GRU and residual MLP). The maps $W_{\text{sem}}, W_{\text{phon}}, W_{\text{bg}} \in [0, 1]^{16 \times 16}$ (averaged over heads) sum to 1 at every location.
@@ -319,8 +330,9 @@ Each language $L$ has an inventory tensor `feat_table` of shape `(|\mathcal{S}_L
    - Training augmentation uses `F.affine_grid` and `F.grid_sample` on batches. Draw random translations of up to six pixels per axis, isotropic scale in `[0.93, 1.05]` and SDF threshold jitter of up to 0.04. Apply the same spatial transform to the role targets. Pad the SDF with −1 and the role targets with zero. Keep ordering and augmentation draws independent of model initialisation and dropout.
    - Optional component scaling (`--component-scale-px`, default 0, range 0–16 per axis) approximates changes in component proportions without using structural annotations. One value sets both limits. Two values specify horizontal and vertical limits in that order. On each axis independently, keep the midpoint fixed with probability ½ or move it by a uniform offset within that axis's limit in pixels. Stretch the two halves linearly with fixed outer edges. For an affine sampling coordinate $v$ in $[-1,1]$ and normalised offset $d$ (pixels divided by 64), sample at $(v-d)/(1+d)$ for $v<d$ and $(v-d)/(1-d)$ otherwise. Keep out-of-bounds coordinates unchanged. Compose the grids before interpolation and use the same normalised offsets for any role masks. Draw offsets after the original augmentation parameters. Generate one view per training glyph per epoch, retaining the batch count. Validation and test glyphs receive no augmentation.
    - Optional whole-glyph compression (`--glyph-squeeze`, off by default) retains a uniformly sampled fraction $w$ between 0.60 and 0.90 of the width, with height unchanged, on 25% of training views. The fixed horizontal anchor is $x=116$ with probability 0.8 and $x=12$ otherwise, in pixel-edge coordinates on the 128-pixel canvas. Draw independently after the other augmentation parameters. In forward order, warp component proportions, compress the whole glyph and then apply the global affine transform. For inverse sampling, transform the affine grid coordinate $v_x$ to $a+(v_x-a)/w$ with $a=(x-64)/64$ before applying the inverse component warp. Use the same grid mapping for role masks and interpolate each tensor once. Labels are unchanged.
-   - Optimiser: `AdamW(lr=6e-4, betas=(0.9, 0.99), weight_decay=5e-2, fused=True)`, batch size `256`, `60` epochs, linear warmup `2` epochs + cosine decay to `1e-5`, gradient clip `1.0`, `bfloat16` autocast, `channels_last`.
-   - Choose each run's checkpoint by primary Mandarin top-5 on `val_in`. Save `best_val_in.pt` and `latest.pt` with configuration, inventories, supervision, active loss weights, seed, split hash and validation metrics. Choose between runs as specified in §4.4.
+   - Optimiser: `AdamW(lr=6e-4, betas=(0.9, 0.99), weight_decay=5e-2, fused=True)`, batch size `256`, `60` epochs by default or `160` for the selected model, linear warmup `2` epochs + cosine decay to `1e-5`, gradient clip `1.0`, `bfloat16` autocast, `channels_last`.
+   - The optional `--max-temperature` bounds each head's cosine scale (default 50, minimum 10). The optional `--ema-decay` averages weights once per optimiser step. Zero disables averaging. Initialise the average after the first step and update it with the specified fraction of the old average and the remaining fraction of the new weights. At validation and inference use the averaged `model_state`. Resume the optimiser with `online_model_state` and restore the average separately.
+   - Save `best_val_in.pt` by highest primary Mandarin top-five on `val_in` and `latest.pt` by training progress. A Cantonese-only or Middle Chinese-only run ranks its own epochs by any-attested top-five on `val_in` and cannot enter Mandarin selection. Include configuration, inventories, supervision, active loss weights, seed, split hash and validation metrics. The validation comparison (§4.4) can enter both checkpoints under distinct names. Fit each memory to its own parent.
    - Budget on the RTX 3060 is about 0.5–1.5 h and 5 GB peak reserved VRAM (§1.3). Use the 50-step profile for each configuration.
 
 ### 4.3 `128×128` SDF rectified flow-matching generator (`sdmd/model/flow_unet.py`)
@@ -375,21 +387,54 @@ Each language $L$ has an inventory tensor `feat_table` of shape `(|\mathcal{S}_L
 | `slot-reading` | `slot` | `reading-only` | `mandarin` |
 | `slot-structured` (disabled, §4.2) | `slot` | `structured` | `mandarin` |
 
-Keep data order, training examples, augmentation draws, backbone, syllable head, set loss, seed and optimisation budget matched. The first contrast changes spatial processing, including the Transformer. The second would change structural supervision, but the structured reader is disabled until its role targets match the glyphs (§4.2), so the minimum comparison has two readers. Use both frozen readers on the same role interventions, including a pooled winner. Where resources permit, extend the selected reader's run to Mandarin plus Cantonese and then all three varieties on the same split and compare on common Mandarin rows. Removing localisation alone and replacing set likelihood with membership loss are optional single-factor comparisons. Report missing outcomes as unmeasured.
+Keep data order, training examples, augmentation draws, backbone, syllable head, set loss, seed and optimisation budget matched. The first contrast changes spatial processing, including the Transformer. The second would change structural supervision, but the structured reader is disabled until its role targets match the glyphs (§4.2), so the minimum comparison has two readers. Use the same role interventions for the selected reader and the original comparison readers. The selected reader’s exact pooled parent provides a control if the effect of retrieval is of interest.
+
+For the [language comparison](./mandarin-reader.md#what-other-supervision-changed), train each variety separately and all three together. Compare each joint head with its monolingual counterpart on the same labelled glyphs. The Mandarin plus Cantonese pair alone remains unmeasured. For the regularised Mandarin comparison, hold the projection, weight averaging and cosine scale cap fixed between primary-set and membership losses. Comparing either with the original set loss changes several factors together. Report missing outcomes as unmeasured.
 
 #### Exemplar-augmented readout
 
-`tools.fit_exemplar_readout` wraps a frozen trained reader in `sdmd.model.exemplar_reader.ExemplarAugmentedReader`. It changes no reader weights.
+[`tools.fit_exemplar_readout`](../tools/fit_exemplar_readout.py) wraps a fixed reader in [`ExemplarAugmentedReader`](../sdmd/model/exemplar_reader.py). The selected Mandarin configuration uses 16,226 labelled training glyphs, 14,130 variant clusters and 1,540 syllables. The table gives the fitted values from the selected checkpoint, `exemplar-s2-latest`.
 
-- **Memory.** Pass every Mandarin-labelled training glyph through the frozen reader once, without augmentation. Average the unit reading vectors $z_{\text{phon}}$ within each training variant cluster and normalise again. Each cluster stores a reading distribution, a mixture of its primary readings and a uniform distribution over all its attested readings.
-- **Prediction.** For a glyph $x$, take the $k$ most similar cluster centroids by cosine similarity and weight their reading distributions by a softmax of similarity at temperature $\tau_{\text{mem}}$, giving $P_{\text{mem}}$. Mix it with the reader's own distribution at temperature $T$: $P(s\mid x) = (1-\alpha(x))\,P_{\text{head}}(s\mid x;T) + \alpha(x)\,P_{\text{mem}}(s\mid x)$. The weight $\alpha(x)$ is a logistic function of the highest centroid similarity.
-- **Fitting on training data only.** Choose $\tau_{\text{mem}}$, the primary/uniform mixture and $k$ by primary top-five on training glyphs whose family has another training cluster, excluding each glyph's own cluster from retrieval. Fit the threshold and slope of $\alpha$ to separate the highest similarity with the own cluster excluded from that with every cluster sharing a family key or tag excluded. Set $T$ so the mean entropy of $P_{\text{head}}$ on training glyphs matches that of the held-out-cluster $P_{\text{mem}}$, because the reader has memorised its own training glyphs.
-- **Contract.** Inference uses the glyph alone. The checkpoint stores the training memory, as the glyph-neighbour baseline does. No validation or test data, family key or annotation enters fitting or inference. Evaluate and select it like any other reader.
+**Build the memory.** In evaluation mode, pass each labelled training glyph through the base reader once without augmentation. Within each variant cluster $c$, average the unit vectors obtained from $z_{\text{phon}}$ and normalise the result to obtain $u_c$. For glyph $i$, let $U_i$ be uniform over its distinct attested readings and $D_i$ put all mass on its primary reading. Use $D_i=U_i$ if it lacks a primary. Average the glyph distributions within each cluster with equal weights.
+
+$$q_c = \frac{1}{|c|}\sum_{i\in c}\big[(1-\beta)D_i+\beta U_i\big]$$
+
+Only labelled members enter these averages. Store the centroids and distributions as fixed buffers of shape `[14130,256]` and `[14130,1540]`.
+
+**Predict.** Let $\ell(x)$ be the base classifier logits from §4.1, $s_c=\cos(z_{\text{phon}}(x),u_c)$ and $N_k$ the $k$ clusters with highest similarity. The memory scale $\lambda$ multiplies cosine similarity, whereas the head temperature $T$ divides logits.
+
+$$P_{\text{head}}=\operatorname{softmax}(\ell(x)/T),\qquad
+P_{\text{mem}}=\sum_{c\in N_k}\frac{\exp(\lambda s_c)}{\sum_{j\in N_k}\exp(\lambda s_j)}q_c$$
+
+$$\alpha=\alpha_{\min}+(\alpha_{\max}-\alpha_{\min})\,\sigma\!\left(a\left(\max_c s_c-b\right)\right),\qquad
+P=(1-\alpha)P_{\text{head}}+\alpha P_{\text{mem}}$$
+
+Here $\sigma$ is the logistic function. The wrapper renormalises $P$ and returns its log, flooring probabilities at $10^{-30}$ before the logarithm, in `ReaderOutput.logits["mandarin"]`. Other fields pass through unchanged. The mixture is defined over the stored inventory only.
+
+| Quantity | Field in `fitted_hyperparameters` | Selected value |
+| --- | --- | ---: |
+| Neighbours $k$ | `top_k` | 50 |
+| Uniform share $\beta$ | `beta` | 0.75 |
+| Memory scale $\lambda$ | `mem_temperature` | 12 |
+| Head temperature $T$ | `head_temperature` | 2.47225 |
+| Gate slope $a$ | `gate_slope` | 5 |
+| Gate midpoint $b$ | `gate_threshold` | 0.707265 |
+| Weight limits | `alpha_min`, `alpha_max` | 0, 1 |
+
+**Fit on training rows only.** A leave-one-cluster-out search excludes the query's own variant cluster. A leave-one-family-out search also excludes all clusters sharing a real family key or any family tag with that cluster. These exclusions apply to retrieval. The base network has already learnt on the training glyphs.
+
+1. On primary-labelled queries with another training cluster in their annotated family, maximise primary top-five hits in the first search, breaking ties by lower primary negative log likelihood. Search $k$ in {5, 10, 20, 50, 128}, $\lambda$ in {12, 18, 25, 35, 50} and $\beta$ in {0.15, 0.30, 0.50, 0.75, 1}.
+2. On queries with both a relative and an unrelated cluster available, set $b$ halfway between the median best similarities of the two searches. Fit $a$ by binary cross-entropy to distinguish the searches and clamp it to [5, 40].
+3. On the first step's queries, match the mean entropy of the softened classifier to that of the leave-one-cluster-out memory by searching $T$ in [1, 10].
+
+The fit uses training family metadata to construct these comparisons. Neither validation nor test glyphs enter the fit. At inference, `forward(sdf)` uses only the image and the stored checkpoint. Curation thresholds are a separate validation decision (§5.3).
+
+**Other varieties.** Each fit augments one head and preserves the other heads of a joint reader. Cantonese and Middle Chinese have no designated primary. For either, fix $\beta=1$, use all labelled queries with family support for the search and maximise any-attested top-five, breaking ties by lower set negative log likelihood. A candidate with zero vote mass cannot count as a hit. Report primary accuracy as unmeasured. Use `--diagnostic-only` when comparing models without a Mandarin head.
 
 #### Selection and final evaluation
 
 1. `tools.eval_baselines` and `tools.eval_reader` default to validation. For the curation decision pass only `val_in` and `val_ood` primary Mandarin top-5 values to `sdmd.eval.selection.select_reader`. Both mappings must contain the same model keys, including `marginal`, `family`, `neighbour` and `pooled`. Exclude test scores, demonstration items and human responses from selection.
-2. Require a strict gain over marginal and glyph neighbour on each validation split and over family retrieval on `val_in`. A slot reader must also beat `pooled` on `val_in`. Choose by highest `val_in`, then highest `val_ood`, then ascending model key. Missing required scores cannot substantiate a gain. If none qualifies, revisit the reader on validation data and leave the tests closed.
+2. Require a strict gain over marginal and glyph neighbour on each validation split and over family retrieval on `val_in`. Every candidate other than `pooled` must also beat `pooled` on `val_in`. Choose by highest `val_in`, then highest `val_ood`, then ascending model key. Missing required scores cannot substantiate a gain. If none qualifies, revisit the reader on validation data and leave the tests closed.
 3. Save the selected checkpoint hash, split hash, baselines, comparison checkpoints, metrics, thresholds and inference settings in a frozen manifest. Only an explicit final evaluation with that manifest may score `test_in`, `test_ood`, `test_untagged` and supported `test_strict`. Report all locked comparisons in one pass, including negative results. Never reselect on test performance. If a later experiment uses these results for design, reserve fresh confirmation data or mark it exploratory.
 
 #### Phonetic family diagnostic
@@ -410,7 +455,7 @@ Keep data order, training examples, augmentation draws, backbone, syllable head,
 
 ## 5. Curation, coinage and optional human evaluation (`sdmd/curation/`)
 
-Score the visible output of each stage by re-rendering its SVG (§3.3 then §3.1 steps 4–5 on the rasterised path). Retain the raw sample separately for diagnosing conversion losses. The reader is always a frozen checkpoint trained on the `train` split (§4.2); it shares no parameters with the generator.
+Score the visible output of each stage by re-rendering its SVG (§3.3 then §3.1 steps 4–5 on the rasterised path). Retain the raw sample separately for diagnosing conversion losses. The reader is always a frozen checkpoint trained on the `train` split (§§4.1–4.2) with its fitted readout (§4.4). It shares no parameters with the generator.
 
 ### 5.1 Novelty (`sdmd/curation/novelty.py`)
 - **Reference corpus.** State the versions and coverage of the search, starting with the 29,868 Unicode 13.0 ideographs of §2.5 in `SourceHanSansTC-Regular`. Record training-set absence, reference matches, structural matches where assessable and unresolved cases separately. Say “no match found in the searched resources”. An unrecognised variant or missing decomposition leaves uncertainty.
@@ -432,7 +477,7 @@ Score the visible output of each stage by re-rendering its SVG (§3.3 then §3.1
 ### 5.4 Phonology-conditioned coinage (`tools/hallucinate.py --mode gap`)
 - **Query types** (from §2.4): (1) attested syllables; (2) attested syllables held out from conditioning; (3) gap-list entries (`tonal` or `segmental`). Each query also names a radical, e.g. `--pinyin duang1 --radical 167`.
 - **Generation**: compute $e(s^*)$ from features with $E_{\text{syll}} = 0$, sample $K = 32$ candidates at CFG $\gamma = 2.5$, and apply §5.1–5.2.
-- **Scoring**: build a candidate set of the query and matched foils from the inventory: 3 with the same rime and a different initial, 3 with the same initial and a different rime, and every attested tone of the same segments. For `duāng`, for example: `guāng`, `huáng`, `zhuāng`, `duān`, `dāng`, …. Score each with the frozen reader's open-vocabulary scoring (§4.1) on the full syllable. A candidate succeeds if the query ranks first; report the distribution of the query's rank by query type. Rime agreement alone is not success.
+- **Scoring**: build a candidate set of the query and matched foils from the inventory: 3 with the same rime and a different initial, 3 with the same initial and a different rime, and every attested tone of the same segments. For `duāng`, for example: `guāng`, `huáng`, `zhuāng`, `duān`, `dāng`, …. Use the frozen classifier’s `score_candidates` (§4.1) for the query and all foils. Report this separately from the inventory-only mixture (§4.4). A candidate succeeds if the query ranks first; report the distribution of the query's rank by query type. Rime agreement alone is not success.
 - **Radical.** Use top-5 indexing radicals and report semantic-component scores separately, only where the corresponding heads were trained. If absent, record unmeasured. An untrained head cannot verify a request.
 
 ### 5.5 Dictionary cards (`sdmd/curation/cards.py`)
