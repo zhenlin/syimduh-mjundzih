@@ -136,6 +136,16 @@ The structured reader (`--model slot --supervision structured`) is disabled, bec
 
 Check throughput and peak reserved memory against the 10 GB budget. For full training, remove `--profile-steps 50` and the `profile-` prefix. Each run writes `latest.pt` for resuming and `best_val_in.pt` for comparison. Resume with the same flags and `--resume 'runs/<run>/latest.pt'`. The optional `--reading-loss membership` comparison learns a bias per language.
 
+For the hierarchical Mandarin comparison, repeat the pooled profile and full run with `--reading-loss hierarchical` and distinct run names. Keep the seed, data order, augmentation and optimiser schedule fixed. The [loss weights](./technical-specification-v2.md#41-structured-syllable-energy-head-sdmdmodelphonology_headpy) are recorded in the run configuration. The ordinary set likelihood remains the default.
+
+For the component scaling comparison, add `--component-scale-px 8` to the pooled set-loss profile and training commands. The iterator generates one fresh view per glyph per epoch, so the epoch length stays fixed. The default of zero reproduces the original augmentation. Resume with the same value. Checkpoints predating this option imply zero. To compare training budgets, profile and train a fresh run with `--epochs 120`. Its cosine schedule spans the longer run from the start.
+
+For the wider horizontal comparison, use `--component-scale-px 12 8 --epochs 120` in both the profile and training commands. The two numbers give maximum horizontal and vertical centre shifts in pixels, respectively. A single value of `8` and the pair `8 8` give the same configuration. Each limit can range from 0 to 16. Use `pooled-xy120` as the name for this checkpoint in the validation comparison and pass `--extra-set-reader pooled-xy120` to include it in the family probe.
+
+For a whole-glyph squeeze, profile and train with `--component-scale-px 12 8 --glyph-squeeze --epochs 160`. This gives an expected 40 compressed views and 120 ordinary views per glyph. The latter retain the component warp. Use `pooled-squeeze160` in validation. Omit only `--glyph-squeeze` for a duration-matched control. Resume with the same augmentation flags. Older checkpoints imply squeezing is disabled.
+
+To try [fixed 32-dimensional Mandarin vectors](./technical-specification-v2.md#41-structured-syllable-energy-head-sdmdmodelphonology_headpy), add `--mandarin-embedding compact` to the pooled or slot profile and training commands. Include `mandarin` among the requested languages. Start a fresh run when changing the embedding and use the same flag on resume. Evaluation reads the choice from the checkpoint. Older checkpoints and new runs without the flag use `learned`.
+
 ### Comparing checkpoints
 
 Use the run directory names for the baseline report and the two trained checkpoints. The default comparison covers `val_in` and `val_ood`. Each named reader is also scored on the rows where phonetic copy has support.
@@ -147,9 +157,38 @@ uv run python -m tools.remote run comparison -- python -m tools.eval_reader \
   'slot-reading=runs/<slot-reading>/best_val_in.pt'
 ```
 
+To include the hierarchical run in the same comparison, append `'pooled-hierarchical=runs/<hierarchical>/best_val_in.pt'`. Keep the original `pooled` entry as the reference.
+
+For the component scaling comparison, also append `'pooled-scale=runs/<scale60>/best_val_in.pt'`, `'pooled-scale120=runs/<scale120>/best_val_in.pt'` and `'pooled-control120=runs/<control120>/best_val_in.pt'`. The control uses `--epochs 120` with the default zero centre offset.
+
+To add the [exemplar-augmented readout](./technical-specification-v2.md#exemplar-augmented-readout) to a trained reader, fit it on the GPU host. The fit takes under a minute and writes `exemplar_checkpoint.pt` and `fit_summary.json`.
+
+```bash
+uv run python -m tools.remote run exemplar -- python -m tools.fit_exemplar_readout \
+  --checkpoint 'runs/<reader>/best_val_in.pt' \
+  --split-manifest 'runs/<freeze>/g0_manifest.json' --device cuda
+```
+
+Then append `'<name>-exemplar=runs/<exemplar>/exemplar_checkpoint.pt'` to the comparison alongside its base reader.
+
 The resulting `validation.json` contains per-split metrics, the primary Mandarin top-five scores used for selection, the selected model, checkpoint paths and SHA-256 hashes, baseline results and inference settings. A null `selected_model` stops the comparison at validation. See [§4.4 of the specification](./technical-specification-v2.md#44-reading-evaluation-and-baselines-sdmdeval-toolseval_baselinespy-toolseval_readerpy) for the decision rule.
 
 After a successful selection, calibrate on `val_in`. Preserve the comparison report with the chosen settings in a non-empty `locked_thresholds` object as the frozen reader manifest. This is distinct from the earlier split manifest. For the single final pass use `tools.eval_reader --final --manifest 'runs/<freeze-reader>/manifest.json'` on the GPU host. This checks the split and all comparison checkpoints before scoring, writes `final.json` and preserves the validation choice. Empty test splits have zero support and null accuracy.
+
+### Probing phonetic families
+
+Use a validation comparison containing both `pooled` and `pooled-hierarchical`. The diagnostic checks the checkpoint, split and inventory identities. It leaves the original readers, selection and test splits untouched.
+
+```bash
+uv run python -m tools.remote run profile-family -- python -m tools.probe_families \
+  --device cuda --comparison 'runs/<comparison>/validation.json' --adapt --profile-steps 50
+```
+
+Check the peak reserved memory and throughput in `profile.json`. Then repeat with a fresh run name and omit `--profile-steps 50`. The default fit uses 40 epochs. Omit `--adapt` from both commands to skip the separate supervised fine-tuning control.
+
+Use `--extra-set-reader pooled-scale --extra-set-reader pooled-scale120 --extra-set-reader pooled-control120` in both commands to include the component scaling and matched control checkpoints from the comparison. Each receives the same frozen readouts. The optional fine-tuning control still applies only to a copy of the original `pooled` reader.
+
+The full run writes `family_probe.json` and per-query `predictions.json`. Use `val_ood` to assess spontaneous grouping of unseen families. Use `val_in` to measure how easily a labelled reference set or a fitted classifier can recover a familiar family. The component comparison under `contrast` is observational. Only its `labelled/sound` and `labelled/sound+ink` controls receive the actual readings as input. See [the family diagnostic](./technical-specification-v2.md#phonetic-family-diagnostic) for the scoring rules.
 
 ## 7. Maintenance
 

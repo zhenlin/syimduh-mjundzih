@@ -90,6 +90,10 @@ Properties:
 3. **Open-vocabulary scoring**: Because $e(s)$ is built from features, any feature tuple can be scored, including syllables outside the inventory (§6, workflow 2), by setting $E_{\text{syll}} = 0$ and adding the query and its foils to the candidate set.
 4. **Polyphonic characters (`多音字`)**: For a character with attested readings $R(x) \subset \mathcal{S}_L$, the default loss is the set likelihood $-\log \sum_{s \in R(x)} P(s \mid x)$. It is satisfied equally by putting all mass on one attested reading or by spreading it over all of them, so it suits proposing *a* plausible reading but cannot learn usage frequencies or guarantee recall of alternatives. Evaluation therefore reports primary-reading accuracy, any-attested accuracy and set recall separately. If recall of all readings matters, a membership objective (independent per-syllable probabilities) or explicit reading weights (e.g. from `kHanyuPinlu` where available) can be trained instead; uniform weighting is a modelling assumption, not a fact about the data.
 
+5. **Phonological near misses.** An optional Mandarin experiment adds credit for matching the syllable without tone, then the initial's place of articulation and the full rime, then the rime alone. Each term sums probabilities from the original syllable distribution. The model receives no family annotations. Retrieval of relatives among the nearest training glyphs in the learned representation is a separate diagnostic of what the reader learned.
+
+6. **Fixed Mandarin distances.** The optional compact reader projects the visual representation into 32 dimensions. Its syllable vectors are fixed. Cosine distance counts differences in onset, rime and tone with total weights of 3/8, 4/8 and 1/8 respectively. This tests whether an explicit phonological similarity measure helps the reader. The weights are modelling choices. They encode neither perceived similarity ratings nor how often speakers use a syllable.
+
 ---
 
 ## 4. Pillar 2: character hallucination via clamped SDFs and flow matching

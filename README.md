@@ -13,7 +13,7 @@ See the [v2 architecture](docs/architecture-v2.md) and [technical specification]
 
 ## Status
 
-The automatic dataset splits are frozen. The pooled and spatial readers and validation baselines are implemented. The full reader comparison and generator pilot are still ahead. The strict family test remains unmeasured because the audited family list is empty.
+The automatic dataset splits are frozen. On the validation data, a reader that combines a trained glyph model with readings of similar training characters now passes the selection gate. It recovers the main Mandarin reading in its top five for about two thirds of characters from familiar phonetic families and a quarter from unseen ones. The held-out tests stay closed until that choice is frozen, and the generator pilot is still ahead. No hand-audited family list exists, so the strictest family test has no items.
 
 The code of the 2021 prototype remains in the repository for reference. The [2021 prototype retrospective](docs/2021-prototype-retrospective.md) explains why it fell short.
 
