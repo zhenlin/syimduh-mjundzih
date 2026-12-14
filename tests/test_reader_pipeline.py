@@ -201,6 +201,7 @@ def test_final_eval_requires_manifest_and_validates_hashes_before_load(monkeypat
         manifest_path=manifest_path, final=True, copy_supported_codepoints={0x4E00},
     )
     assert result["metrics"]["mandarin"]["phonetic_copy_supported"]["n"] == 1
+    assert result["metrics"]["mandarin"]["readability"]["threshold"] == .7
 
     # A complete pass uses every locked checkpoint on every split, independent
     # of the validation winner. A changed file must fail before any scoring.
@@ -222,6 +223,9 @@ def test_final_eval_requires_manifest_and_validates_hashes_before_load(monkeypat
     assert "selection_results" not in final
     assert set(final["splits"]) == eval_reader.TEST_SPLITS
     assert all(set(rows["mandarin"]) == {"slot-reading", "pooled"} for rows in final["splits"].values())
+    for split in eval_reader.TEST_SPLITS:
+        assert "readability" in final["splits"][split]["mandarin"]["slot-reading"]["metrics"]
+        assert "readability" not in final["splits"][split]["mandarin"]["pooled"]["metrics"]
     checkpoint.write_bytes(b"changed")
     with pytest.raises(ValueError, match="checkpoint SHA-256"):
         eval_reader._comparison(args)
@@ -230,6 +234,15 @@ def test_final_eval_requires_manifest_and_validates_hashes_before_load(monkeypat
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
     with pytest.raises(ValueError, match="locked_thresholds"):
         read_frozen_manifest(manifest_path)
+
+    for invalid_threshold in (True, float("nan"), float("inf"), -0.01, 1.01, "0.7"):
+        manifest["locked_thresholds"] = {"top5_mass": invalid_threshold}
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        with pytest.raises(ValueError, match="top5_mass"):
+            read_frozen_manifest(manifest_path)
+    manifest["locked_thresholds"] = {"top5_mass": None}
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    assert read_frozen_manifest(manifest_path)["locked_thresholds"]["top5_mass"] is None
 
 
 def test_unknown_split_is_rejected_before_checkpoint_access(tmp_path):

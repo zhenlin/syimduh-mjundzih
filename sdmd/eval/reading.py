@@ -109,6 +109,7 @@ def reading_metrics(
     *,
     topk: int = 5,
     ece_bins: int = 15,
+    readability_threshold: float | None = None,
     radical_logits: Tensor | None = None,
     radical_targets: Tensor | None = None,
     radical_mask: Tensor | None = None,
@@ -134,6 +135,14 @@ def reading_metrics(
         raise ValueError("feature_table must have one row per logit")
     if topk < 1 or ece_bins < 1:
         raise ValueError("topk and ece_bins must be positive")
+    if readability_threshold is not None and (
+        isinstance(readability_threshold, bool)
+        or not isinstance(readability_threshold, (int, float))
+        or not 0 <= readability_threshold <= 1
+    ):
+        raise ValueError("readability_threshold must be a finite number in [0, 1]")
+    if readability_threshold is not None and topk != 5:
+        raise ValueError("readability_threshold requires topk=5")
 
     device = logits.device
     targets = targets.to(device=device, dtype=torch.long)
@@ -163,6 +172,18 @@ def reading_metrics(
         f"any_attested_top{topk}": float(topk_hits[labelled].float().mean()) if labelled.any() else None,
         f"set_recall_at_{topk}": None,
     }
+    if readability_threshold is not None:
+        retained = labelled & (topk_mass >= readability_threshold)
+        retained_n = int(retained.sum())
+        labelled_n = int(labelled.sum())
+        hits = int(topk_hits[retained].sum())
+        result["readability"] = {
+            "threshold": float(readability_threshold),
+            "n": retained_n,
+            "coverage": retained_n / labelled_n if labelled_n else None,
+            "any_attested_top5": hits / retained_n if retained_n else None,
+            "hits": hits,
+        }
     if labelled.any():
         unique_valid = _unique_target_mask(targets, valid)
         intersect = _hits(top, targets, unique_valid, top_supported).sum(dim=1).float()

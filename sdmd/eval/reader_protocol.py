@@ -28,6 +28,11 @@ def read_frozen_manifest(path: Path) -> dict[str, Any]:
         manifest = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as error:
         raise ValueError(f"cannot read frozen reader manifest {path}: {error}") from error
+    return validate_frozen_manifest(manifest)
+
+
+def validate_frozen_manifest(manifest: dict[str, Any]) -> dict[str, Any]:
+    """Use the same selection and schema checks before freezing and before scoring."""
     if not isinstance(manifest, dict):
         raise ValueError("frozen reader manifest must be a JSON object")
     required = {
@@ -55,6 +60,13 @@ def read_frozen_manifest(path: Path) -> dict[str, Any]:
         raise ValueError("manifest baselines must explicitly include marginal, family, neighbour and phonetic_copy")
     if not isinstance(manifest["locked_thresholds"], dict) or not manifest["locked_thresholds"]:
         raise ValueError("manifest must record non-empty locked_thresholds")
+    top5_mass = manifest["locked_thresholds"].get("top5_mass")
+    if top5_mass is not None and (
+        isinstance(top5_mass, bool)
+        or not isinstance(top5_mass, (int, float))
+        or not 0 <= top5_mass <= 1
+    ):
+        raise ValueError("manifest locked_thresholds.top5_mass must be a finite number in [0, 1]")
     if not isinstance(manifest["inference_settings"], dict) or not {"device", "batch_size"} <= set(manifest["inference_settings"]):
         raise ValueError("manifest must record non-empty inference_settings")
     settings = manifest["inference_settings"]
@@ -128,6 +140,7 @@ def evaluate_reader_batches(
     epoch: int = 0,
     copy_supported_codepoints: dict[str, set[int]] | set[int] | None = None,
     structured: bool = False,
+    readability_threshold: float | None = None,
 ) -> tuple[dict[str, Any], list[int]]:
     """Use identical labelled-row metrics in training and standalone evaluation."""
     collected: dict[str, list[torch.Tensor]] = {}
@@ -193,7 +206,9 @@ def evaluate_reader_batches(
                     extras[f"{task}_mask"] = torch.cat(collected[task + ".mask"])
         metric = reading_metrics(
             logits, targets, primary, has_label, inventory.feature_table.cpu(),
-            inventory.feature_names, **extras,
+            inventory.feature_names,
+            readability_threshold=readability_threshold if language == "mandarin" else None,
+            **extras,
         )
         if language == "mandarin" and "loc.error" in collected:
             errors = torch.cat(collected["loc.error"])

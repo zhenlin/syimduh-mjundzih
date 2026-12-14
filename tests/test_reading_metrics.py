@@ -103,6 +103,39 @@ def test_unlabelled_rows_return_finite_empty_metrics() -> None:
     assert result["risk_coverage_top5_mass"] == {"coverage": [], "accuracy": []}
 
 
+def test_readability_uses_inclusive_top5_mass_threshold_and_handles_empty_support():
+    logits = torch.tensor([[0., 0., 0., 0., 0., 0.], [2., 0., 0., 0., 0., 0.]])
+    targets = torch.tensor([[0], [5]])
+    primary = torch.tensor([0, 5])
+    labelled = torch.tensor([True, True])
+    feature_table = torch.tensor([[0], [0], [0], [0], [0], [0]])
+    threshold = float(torch.softmax(logits[1], dim=-1).topk(5).values.sum())
+
+    result = reading_metrics(
+        logits, targets, primary, labelled, feature_table, ("rime_idx",),
+        readability_threshold=threshold,
+    )
+    assert result["readability"] == {
+        "threshold": threshold,
+        "n": 1,
+        "coverage": 0.5,
+        "any_attested_top5": 0.0,
+        "hits": 0,
+    }
+
+    empty = reading_metrics(
+        logits[:1], targets[:1], primary[:1], torch.tensor([False]),
+        feature_table, ("rime_idx",), readability_threshold=0.0,
+    )
+    assert empty["readability"] == {
+        "threshold": 0.0,
+        "n": 0,
+        "coverage": None,
+        "any_attested_top5": None,
+        "hits": 0,
+    }
+
+
 def test_metrics_validate_shapes() -> None:
     try:
         reading_metrics(

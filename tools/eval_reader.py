@@ -152,10 +152,14 @@ def evaluate_checkpoint(
     if device_obj.type == "cuda":
         model = model.to(memory_format=torch.channels_last)
     model.load_state_dict(state["model_state"], strict=True)
+    readability_threshold = None
+    if final and manifest is not None and model_name == manifest["selected_model"]:
+        readability_threshold = manifest["locked_thresholds"].get("top5_mass")
     metrics, codepoints = evaluate_reader_batches(
         model, iterator, iterator.inventories, iterator_args.languages, epoch=0,
         copy_supported_codepoints=copy_supported_codepoints,
         structured=config.get("supervision") == "structured",
+        readability_threshold=readability_threshold,
     )
     return {
         "model": model_name,
