@@ -34,6 +34,50 @@ def _list(value) -> list[int]:
     return [int(item) for item in (value or [])]
 
 
+def normalise_component_scale(value: float | tuple[float, float] | list[float]) -> float | tuple[float, float]:
+    """Validate component centre-shift limits and canonicalise equal axis limits."""
+    if isinstance(value, bool):
+        raise ValueError("component_scale_px must be a finite scalar or pair in [0, 16]")
+    if isinstance(value, (int, float)):
+        values = (value,)
+    elif isinstance(value, (tuple, list)) and len(value) == 2:
+        values = tuple(value)
+    else:
+        raise ValueError("component_scale_px must be a finite scalar or pair in [0, 16]")
+    if any(isinstance(item, bool) or not isinstance(item, (int, float))
+           or not math.isfinite(item) or not 0 <= item <= 16 for item in values):
+        raise ValueError("component_scale_px must be a finite scalar or pair in [0, 16]")
+    limits = tuple(float(item) for item in values)
+    if len(limits) == 1:
+        return limits[0]
+    return limits[0] if limits[0] == limits[1] else limits
+
+
+def _component_grid(grid: torch.Tensor, offsets: torch.Tensor) -> torch.Tensor:
+    """Warp normalised grid coordinates around one shifted split per axis."""
+    if grid.ndim != 4 or grid.shape[-1] != 2 or offsets.shape != (grid.shape[0], 2):
+        raise ValueError("grid must be [B,H,W,2] and offsets must be [B,2]")
+    offset = offsets[:, None, None, :]
+    mapped = torch.where(grid < offset, (grid - offset) / (1 + offset),
+                         (grid - offset) / (1 - offset))
+    return torch.where(grid.abs() <= 1, mapped, grid)
+
+
+def _inverse_squeeze_grid(
+    grid: torch.Tensor, widths: torch.Tensor, anchors: torch.Tensor, active: torch.Tensor,
+) -> torch.Tensor:
+    """Apply an inverse horizontal squeeze around each glyph's fixed x anchor."""
+    batch = grid.shape[0]
+    if (grid.ndim != 4 or grid.shape[-1] != 2 or widths.shape != (batch,)
+            or anchors.shape != (batch,) or active.shape != (batch,)):
+        raise ValueError("expected grid [B,H,W,2] and per-glyph width, anchor and active vectors")
+    widths = widths[:, None, None]
+    anchors = anchors[:, None, None]
+    squeezed_x = anchors + (grid[..., 0] - anchors) / widths
+    x = torch.where(active[:, None, None], squeezed_x, grid[..., 0])
+    return torch.stack((x, grid[..., 1]), dim=-1)
+
+
 class GlyphBatchIterator:
     """Load the split table and yield deterministic, optionally augmented batches."""
 
@@ -42,7 +86,9 @@ class GlyphBatchIterator:
                  split: str = "train", languages: Sequence[str] = ("mandarin",),
                  batch_size: int = 256, device: str | torch.device = "cpu",
                  seed: int = 20261212, supervision: str = "reading-only",
-                 localisation: bool = True, augment=None):
+                 localisation: bool = True, augment=None,
+                 component_scale_px: float | tuple[float, float] | list[float] = 0.0,
+                 glyph_squeeze: bool = False):
         import pyarrow.parquet as pq
 
         if split not in SPLIT_NAMES:
@@ -53,8 +99,15 @@ class GlyphBatchIterator:
             raise ValueError("supervision must be 'reading-only' or 'structured'")
         if not isinstance(seed, int) or isinstance(seed, bool):
             raise TypeError("seed must be an integer")
+        component_scale_px = normalise_component_scale(component_scale_px)
+        if not isinstance(glyph_squeeze, bool):
+            raise ValueError("glyph_squeeze must be a bool")
         self.data_dir, self.sdf_cache, self.split = Path(data_dir), Path(sdf_cache), split
         self.batch_size, self.seed = batch_size, seed
+        self.component_scale_px = component_scale_px
+        self.glyph_squeeze = glyph_squeeze
+        limits = (component_scale_px, component_scale_px) if isinstance(component_scale_px, float) else component_scale_px
+        self._component_scale_axes = torch.tensor(limits, dtype=torch.float32) / 64
         self.device = resolve_device(device)
         self.supervision, self.localisation = supervision, bool(localisation)
         self.augment = (split == "train") if augment is None else bool(augment)
@@ -188,9 +241,33 @@ class GlyphBatchIterator:
             theta = theta.to(sdf.device)
             jitter = (torch.rand((len(rows), 1, 1, 1), generator=gen) * .08 - .04).to(sdf.device)
             grid = F.affine_grid(theta, sdf.shape, align_corners=False)
+            component_offsets = None
+            if self.component_scale_px != 0.0:
+                unit_offsets = torch.rand((len(rows), 2), generator=gen) * 2 - 1
+                offsets = unit_offsets * self._component_scale_axes
+                enabled = torch.rand((len(rows), 2), generator=gen) < .5
+                component_offsets = torch.where(enabled, offsets, torch.zeros_like(offsets)).to(sdf.device)
+            squeeze_widths = squeeze_anchors = squeeze_active = None
+            if self.glyph_squeeze:
+                squeeze_active = torch.rand((len(rows),), generator=gen) < .25
+                squeeze_widths = .60 + torch.rand((len(rows),), generator=gen) * .30
+                right_anchored = torch.rand((len(rows),), generator=gen) < .8
+                right = 2 * (116 / 128) - 1
+                left = 2 * (12 / 128) - 1
+                squeeze_anchors = torch.where(right_anchored, right, left)
+                squeeze_widths = squeeze_widths.to(sdf.device)
+                squeeze_anchors = squeeze_anchors.to(sdf.device)
+                squeeze_active = squeeze_active.to(sdf.device)
+                grid = _inverse_squeeze_grid(grid, squeeze_widths, squeeze_anchors, squeeze_active)
+            if component_offsets is not None:
+                grid = _component_grid(grid, component_offsets)
             sdf = (F.grid_sample((sdf + jitter).clamp(-1, 1) + 1, grid, mode="bilinear", padding_mode="zeros", align_corners=False) - 1).clamp(-1, 1)
             if loc_targets is not None:
                 grid16 = F.affine_grid(theta, (len(rows), 2, 16, 16), align_corners=False)
+                if squeeze_widths is not None:
+                    grid16 = _inverse_squeeze_grid(grid16, squeeze_widths, squeeze_anchors, squeeze_active)
+                if component_offsets is not None:
+                    grid16 = _component_grid(grid16, component_offsets)
                 loc_targets = F.grid_sample(loc_targets.to(sdf.device), grid16, mode="bilinear", padding_mode="zeros", align_corners=False)
 
         def padded(field, lang):

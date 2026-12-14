@@ -33,7 +33,11 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--model", choices=("pooled", "slot"), default="slot")
     parser.add_argument("--languages", nargs="+", choices=("mandarin", "cantonese", "middle_chinese"), default=["mandarin"])
     parser.add_argument("--supervision", choices=("reading-only", "structured"), default="reading-only")
-    parser.add_argument("--reading-loss", choices=("set", "membership"), default="set")
+    parser.add_argument("--reading-loss", choices=("set", "membership", "hierarchical"), default="set")
+    parser.add_argument(
+        "--mandarin-embedding", choices=("learned", "compact"), default="learned",
+        help="use learned Mandarin vectors (default) or fixed 32-dimensional phonological vectors",
+    )
     parser.add_argument("--no-localisation", action="store_true")
     parser.add_argument(
         "--experimental-structured", action="store_true",
@@ -47,6 +51,23 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--seed", type=int, default=20261212)
     parser.add_argument("--epochs", type=int, default=60)
     parser.add_argument("--batch-size", type=int, default=256)
+    parser.add_argument(
+        "--component-scale-px", type=float, nargs="+", default=0.0,
+        help=(
+            "optional maximum centre offset in pixels: one value applies equally to both axes, "
+            "or give X Y separately; applied with 50%% probability independently per axis; "
+            "each value must be in [0, 16] for 128px glyphs; zero keeps the baseline"
+        ),
+    )
+    parser.add_argument(
+        "--glyph-squeeze", action="store_true",
+        help=(
+            "training augmentation with 25%% probability: retain 60–90%% of glyph width, "
+            "use fixed anchors x=116 (80%% probability) or x=12 (20%% probability) on a 128px canvas, "
+            "and keep height fixed; "
+            "independent of component-scale warping"
+        ),
+    )
     parser.add_argument("--learning-rate", type=float, default=6e-4)
     parser.add_argument("--weight-decay", type=float, default=5e-2)
     parser.add_argument("--grad-accum", type=int, default=1)
@@ -61,15 +82,35 @@ def _uses_localisation(args):
     return args.model == "slot" and args.supervision == "structured" and not args.no_localisation
 
 
+def _component_scale(args):
+    value = getattr(args, "component_scale_px", 0.0)
+    if isinstance(value, list):
+        if len(value) == 1:
+            value = value[0]
+        elif len(value) == 2:
+            value = tuple(value)
+    from sdmd.data_v2 import normalise_component_scale
+
+    return normalise_component_scale(value)
+
+
 def _config(args):
-    return {
+    config = {
         "model": args.model, "languages": tuple(args.languages), "seed": args.seed,
         "supervision": args.supervision, "reading_loss": args.reading_loss,
+        "mandarin_embedding": getattr(args, "mandarin_embedding", "learned"),
         "localisation": _uses_localisation(args),
         "batch_size": args.batch_size, "learning_rate": args.learning_rate,
         "weight_decay": args.weight_decay, "grad_accum": args.grad_accum,
         "grad_checkpoint": args.grad_checkpoint, "compile": args.compile,
+        "component_scale_px": _component_scale(args),
+        "glyph_squeeze": getattr(args, "glyph_squeeze", False),
     }
+    if args.reading_loss == "hierarchical":
+        from sdmd.model.phonology_head import HIERARCHICAL_WEIGHTS
+
+        config["hierarchical_weights"] = dict(HIERARCHICAL_WEIGHTS)
+    return config
 
 
 def _iterator(args, split: str, device: torch.device):
@@ -86,7 +127,22 @@ def _iterator(args, split: str, device: torch.device):
         supervision=args.supervision,
         localisation=_uses_localisation(args),
         augment=(split == "train"),
+        component_scale_px=_component_scale(args) if split == "train" else 0.0,
+        glyph_squeeze=getattr(args, "glyph_squeeze", False) if split == "train" else False,
     )
+
+
+def _validate_resume_config(args, saved_config: dict) -> None:
+    legacy_defaults = {"component_scale_px": 0.0, "glyph_squeeze": False, "mandarin_embedding": "learned"}
+    for key, current in _config(args).items():
+        # Older checkpoints imply the original augmentation and learned embedding.
+        expected = saved_config.get(key, legacy_defaults.get(key))
+        if key == "component_scale_px":
+            from sdmd.data_v2 import normalise_component_scale
+
+            expected = normalise_component_scale(expected)
+        if expected != current:
+            raise ValueError(f"resume checkpoint {key} does not match current run")
 
 
 def _model(args, inventories, num_semantics: int) -> torch.nn.Module:
@@ -94,15 +150,34 @@ def _model(args, inventories, num_semantics: int) -> torch.nn.Module:
         from sdmd.model.pooled_reader import PooledPhonologyReader
 
         model = PooledPhonologyReader(
-            inventories, num_semantics=num_semantics, supervision=args.supervision
+            inventories, num_semantics=num_semantics, supervision=args.supervision,
+            mandarin_embedding=getattr(args, "mandarin_embedding", "learned"),
         )
     else:
         from sdmd.model.reader import SpatialPhonologyReader
 
         model = SpatialPhonologyReader(
-            inventories, num_semantics=num_semantics, supervision=args.supervision
+            inventories, num_semantics=num_semantics, supervision=args.supervision,
+            mandarin_embedding=getattr(args, "mandarin_embedding", "learned"),
         )
     model.backbone.grad_checkpoint = args.grad_checkpoint
+    exemplar = getattr(args, "exemplar", None)
+    if exemplar is not None:
+        if not isinstance(exemplar, dict):
+            raise ValueError("exemplar configuration must be a mapping")
+        if "num_clusters" not in exemplar:
+            raise ValueError("exemplar configuration must specify num_clusters")
+        variety = exemplar.get("variety", "mandarin")
+        if variety not in inventories:
+            raise ValueError(f"exemplar variety {variety!r} is missing from inventories")
+        from sdmd.model.exemplar_reader import ExemplarAugmentedReader
+
+        model = ExemplarAugmentedReader(
+            model,
+            num_clusters=int(exemplar["num_clusters"]),
+            num_syllables=len(inventories[variety].syllables),
+            variety=variety,
+        )
     return model
 
 
@@ -217,10 +292,7 @@ def run(args) -> dict[str, Any]:
         if state.get("split_sha256") != train_iter.split_sha256:
             raise ValueError("resume checkpoint split hash does not match current data")
         validate_reader_data(state, train_iter)
-        for key, current in _config(args).items():
-            expected = state.get("config", {}).get(key)
-            if expected != current:
-                raise ValueError(f"resume checkpoint {key} does not match current run")
+        _validate_resume_config(args, state.get("config", {}))
         if state.get("seed") != args.seed:
             raise ValueError("resume checkpoint seed does not match its configuration")
         start_epoch = int(state["epoch"])

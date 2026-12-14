@@ -10,8 +10,10 @@ dependencies = [
     "pandas>=2.2",
     "pillow>=11.0",
     "pyarrow>=19.0",
+    "safetensors>=0.8",
     "scipy>=1.15",
     # PyPI wheels: CUDA 13 on Linux x86_64 (needs NVIDIA driver >= 580), MPS on macOS arm64.
+    "timm>=1.0",
     "torch>=2.15",
     "tqdm>=4.66",
 ]

@@ -10,8 +10,9 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import torch
 
-from sdmd.phonology.inventory import write_inventories
+from sdmd.phonology.inventory import build_inventories, write_inventories
 from sdmd.types import SyllableInventorySpec
+from tools.eval_reader import evaluate_checkpoint
 from tools.train_reader import _parser, run
 
 
@@ -114,5 +115,29 @@ def test_pooled_membership_checkpoint_resume_matches_uninterrupted(tmp_path):
 
         bias = resumed_state["model_state"]["heads.mandarin.membership_bias"]
         assert abs(float(bias) + float(np.log(2.0))) > 1e-8
+    finally:
+        torch.set_num_threads(old_threads)
+
+
+def test_compact_embedding_checkpoint_runs_and_evaluates(tmp_path):
+    old_threads = torch.get_num_threads()
+    torch.set_num_threads(4)
+    try:
+        data_dir, sdf_cache = _synthetic_data(tmp_path)
+        write_inventories(build_inventories({1: {"kMandarin": ["mā", "bā"]}}), data_dir)
+        args = _args(data_dir, sdf_cache, tmp_path / "compact", epochs=1)
+        args.mandarin_embedding = "compact"
+        args.reading_loss = "set"
+        trained = run(args)
+        checkpoint = Path(trained["best"])
+        state = torch.load(checkpoint, map_location="cpu", weights_only=False)
+        assert state["config"]["mandarin_embedding"] == "compact"
+        result = evaluate_checkpoint(
+            checkpoint, split="val_in", data_dir=data_dir, sdf_cache=sdf_cache,
+            device="cpu", batch_size=2, seed=20261212,
+        )
+        assert result["mandarin_embedding"] == "compact"
+        assert result["metrics"]["mandarin"]["primary_n"] == 2
+        assert result["checkpoint_sha256"]
     finally:
         torch.set_num_threads(old_threads)

@@ -139,6 +139,8 @@ def evaluate_checkpoint(
     model_args = argparse.Namespace(
         model=config.get("model", model_name), grad_checkpoint=config.get("grad_checkpoint", False),
         supervision=config.get("supervision", "reading-only"),
+        mandarin_embedding=config.get("mandarin_embedding", "learned"),
+        exemplar=config.get("exemplar"),
     )
     model = _model(model_args, iterator.inventories, iterator.num_semantics).to(device_obj)
     if device_obj.type == "cuda":
@@ -155,6 +157,7 @@ def evaluate_checkpoint(
         "checkpoint_sha256": sha256_file(checkpoint),
         "split": split,
         "split_sha256": iterator.split_sha256,
+        "mandarin_embedding": config.get("mandarin_embedding", "learned"),
         "metrics": metrics,
         "codepoints": codepoints,
         "final": bool(final),

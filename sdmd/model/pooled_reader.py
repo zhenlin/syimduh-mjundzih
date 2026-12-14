@@ -12,8 +12,8 @@ from sdmd.types import ReaderOutput, SyllableInventorySpec
 
 class PooledPhonologyReader(_ReaderHeads):
     def __init__(self, inventories: Mapping[str, SyllableInventorySpec], *, num_semantics: int = 0,
-                 supervision: str = "reading-only"):
-        super().__init__(inventories, supervision)
+                 supervision: str = "reading-only", mandarin_embedding: str = "learned"):
+        super().__init__(inventories, supervision, mandarin_embedding=mandarin_embedding)
         self.spatial = False
         self._init_structural_heads(num_semantics)
 

@@ -9,6 +9,7 @@ import torch.nn.functional as F
 from torch import Tensor, nn
 from torch.utils.checkpoint import checkpoint
 
+from sdmd.model.compact_mandarin import CompactMandarinEmbedder
 from sdmd.model.phonology_head import SyllableInventoryEmbedder, StructuredSyllableHead
 from sdmd.model.positional import SinusoidalPositionEmbedding2D
 from sdmd.types import GlyphBatch, ReaderOutput, SyllableInventorySpec
@@ -140,15 +141,24 @@ def _validate_inventories(inventories: Mapping[str, SyllableInventorySpec]) -> N
 
 
 class _ReaderHeads(nn.Module):
-    def __init__(self, inventories, supervision):
+    def __init__(self, inventories, supervision, *, mandarin_embedding: str = "learned"):
         super().__init__()
         _validate_inventories(inventories)
         if supervision not in {"reading-only", "structured"}:
             raise ValueError("supervision must be 'reading-only' or 'structured'")
+        if mandarin_embedding not in {"learned", "compact"}:
+            raise ValueError("mandarin_embedding must be 'learned' or 'compact'")
+        if mandarin_embedding == "compact" and "mandarin" not in inventories:
+            raise ValueError("compact Mandarin embedding requires a Mandarin inventory")
         self.backbone = GlyphBackbone()
         self.supervision = supervision
-        self.heads = nn.ModuleDict({name: StructuredSyllableHead(SyllableInventoryEmbedder.from_inventory(inv, dim=256))
-                                   for name, inv in inventories.items()})
+        self.heads = nn.ModuleDict()
+        for name, inventory in inventories.items():
+            if name == "mandarin" and mandarin_embedding == "compact":
+                embedder = CompactMandarinEmbedder(inventory)
+            else:
+                embedder = SyllableInventoryEmbedder.from_inventory(inventory, dim=256)
+            self.heads[name] = StructuredSyllableHead(embedder, input_dim=256)
 
     def _init_structural_heads(self, num_semantics):
         # Initialise after shared layers so matched runs start from the same weights.
@@ -172,8 +182,8 @@ class _ReaderHeads(nn.Module):
 
 class SpatialPhonologyReader(_ReaderHeads):
     def __init__(self, inventories: Mapping[str, SyllableInventorySpec], *, num_semantics: int = 0,
-                 supervision: str = "reading-only"):
-        super().__init__(inventories, supervision)
+                 supervision: str = "reading-only", mandarin_embedding: str = "learned"):
+        super().__init__(inventories, supervision, mandarin_embedding=mandarin_embedding)
         self.spatial = True
         self.position = SinusoidalPositionEmbedding2D(256)
         self.transformer = nn.ModuleList(TransformerBlock() for _ in range(2))
@@ -215,7 +225,8 @@ def reader_loss(model: nn.Module, output: ReaderOutput, batch: GlyphBatch, *,
         field = "mc" if name == "middle_chinese" else name
         losses[name] = head.loss(
             output.logits[name], getattr(batch, f"{field}_targets"),
-            getattr(batch, f"{field}_mask"), mode=reading_loss,
+            getattr(batch, f"{field}_mask"),
+            mode="set" if reading_loss == "hierarchical" and name != "mandarin" else reading_loss,
         )
     if getattr(model, "supervision", "reading-only") == "structured":
         if "semantic" in output.logits:

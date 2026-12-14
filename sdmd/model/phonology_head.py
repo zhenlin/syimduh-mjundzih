@@ -9,7 +9,11 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
+from sdmd.model.compact_mandarin import CompactMandarinEmbedder
 from sdmd.types import SyllableInventorySpec
+
+
+HIERARCHICAL_WEIGHTS = {"exact": 1.0, "toneless": 0.5, "place_rime": 0.25, "rime": 0.125}
 
 
 def feature_marginals(probabilities: Tensor, feature_ids: Tensor, cardinality: int) -> Tensor:
@@ -52,6 +56,8 @@ class SyllableInventoryEmbedder(nn.Module):
         if not 0 <= residual_dropout < 1 or not 0 <= residual_drop_prob <= 1:
             raise ValueError("residual_dropout must be in [0, 1) and residual_drop_prob in [0, 1]")
         self.num_syllables = num_syllables
+        self.variety: str | None = None
+        self.feature_names: tuple[str, ...] = ()
         self.feature_cardinalities = tuple(int(c) for c in feature_cardinalities)
         self.dim = dim
         self.residual_drop_prob = float(residual_drop_prob)
@@ -75,7 +81,7 @@ class SyllableInventoryEmbedder(nn.Module):
         residual_dropout: float = 0.2,
         residual_drop_prob: float = 0.0,
     ) -> SyllableInventoryEmbedder:
-        return cls(
+        embedder = cls(
             len(inventory.syllables),
             inventory.feature_cardinalities,
             dim=dim,
@@ -83,6 +89,9 @@ class SyllableInventoryEmbedder(nn.Module):
             residual_drop_prob=residual_drop_prob,
             feature_table=inventory.feature_table,
         )
+        embedder.variety = inventory.variety
+        embedder.feature_names = inventory.feature_names
+        return embedder
 
     def set_feature_table(self, feature_table: Tensor) -> None:
         if feature_table.dtype != torch.int64:
@@ -181,8 +190,9 @@ class StructuredSyllableHead(nn.Module):
 
     def __init__(
         self,
-        embedder: SyllableInventoryEmbedder,
+        embedder: SyllableInventoryEmbedder | CompactMandarinEmbedder,
         *,
+        input_dim: int | None = None,
         initial_temperature: float = 10.0,
         max_temperature: float = 50.0,
     ) -> None:
@@ -190,6 +200,14 @@ class StructuredSyllableHead(nn.Module):
         if initial_temperature <= 0 or max_temperature < initial_temperature:
             raise ValueError("temperature bounds must be positive and ordered")
         self.embedder = embedder
+        self.input_dim = embedder.dim if input_dim is None else input_dim
+        if self.input_dim < 1:
+            raise ValueError("input_dim must be positive")
+        self.input_projection = (
+            nn.Linear(self.input_dim, embedder.dim)
+            if self.input_dim != embedder.dim
+            else None
+        )
         self.log_temperature = nn.Parameter(torch.tensor(math.log(initial_temperature)))
         self.membership_bias = nn.Parameter(
             torch.tensor(-math.log(max(1, embedder.num_syllables)), dtype=torch.float32)
@@ -201,10 +219,12 @@ class StructuredSyllableHead(nn.Module):
         return self.log_temperature.clamp(max=math.log(self.max_temperature)).exp().clamp(max=self.max_temperature)
 
     def score_embeddings(self, z_phon: Tensor, embeddings: Tensor) -> Tensor:
-        if z_phon.ndim != 2 or z_phon.shape[-1] != self.embedder.dim:
-            raise ValueError(f"z_phon must have shape (B, {self.embedder.dim})")
+        if z_phon.ndim != 2 or z_phon.shape[-1] != self.input_dim:
+            raise ValueError(f"z_phon must have shape (B, {self.input_dim})")
         if embeddings.ndim != 2 or embeddings.shape[-1] != self.embedder.dim:
             raise ValueError(f"embeddings must have shape (K, {self.embedder.dim})")
+        if self.input_projection is not None:
+            z_phon = self.input_projection(z_phon)
         queries = F.normalize(z_phon, dim=-1, eps=1e-8)
         candidates = F.normalize(embeddings, dim=-1, eps=1e-8)
         return self.temperature * queries @ candidates.T
@@ -266,6 +286,52 @@ class StructuredSyllableHead(nn.Module):
         mask = has_label.to(dtype=torch.float32)
         return (per_row * mask).sum() / mask.sum().clamp_min(1)
 
+    def hierarchical_loss(self, logits: Tensor, targets: Tensor, has_label: Tensor) -> Tensor:
+        """Weighted union-mass NLL over Mandarin phonological abstractions."""
+        table = self.embedder.feature_table
+        names = self.embedder.feature_names
+        if self.embedder.variety != "mandarin" or table is None:
+            raise ValueError("hierarchical loss requires a Mandarin inventory")
+        required = ("initial_idx", "place_idx", "rime_idx")
+        if not all(name in names for name in required):
+            raise ValueError("Mandarin hierarchy requires initial_idx, place_idx and rime_idx")
+        if logits.ndim != 2 or logits.shape[1] != self.embedder.num_syllables:
+            raise ValueError("hierarchical logits must have shape (B, inventory syllables)")
+        if targets.ndim != 2 or targets.shape[0] != logits.shape[0]:
+            raise ValueError("targets must have shape (B, R) matching logits")
+        if has_label.shape != (logits.shape[0],) or has_label.dtype != torch.bool:
+            raise ValueError("has_label must be a boolean tensor with shape (B,)")
+
+        targets = targets.to(device=logits.device, dtype=torch.long)
+        valid = targets >= 0
+        labelled = has_label.to(logits.device) & valid.any(dim=1)
+        safe_targets = targets.clamp_min(0)
+        dtype = torch.float64 if logits.dtype == torch.float64 else torch.float32
+        log_probs = F.log_softmax(logits, dim=1, dtype=dtype)
+
+        # Pack each joint feature tuple into one ID. Only syllables in the
+        # inventory can contribute probability, even for polyphonic targets.
+        initial, place, rime = (names.index(name) for name in required)
+        sizes = self.embedder.feature_cardinalities
+        table = table.to(logits.device)
+        finals = table[:, rime]
+        levels = (
+            ("exact", torch.arange(len(table), device=logits.device), len(table)),
+            ("toneless", table[:, initial] * sizes[rime] + finals, sizes[initial] * sizes[rime]),
+            ("place_rime", table[:, place] * sizes[rime] + finals, sizes[place] * sizes[rime]),
+            ("rime", finals, sizes[rime]),
+        )
+        per_row = log_probs.new_zeros(logits.shape[0])
+        for name, groups, count in levels:
+            hits = torch.zeros((len(logits), count), device=logits.device, dtype=torch.int32)
+            hits.scatter_add_(1, groups[safe_targets], valid.int())
+            # Include every syllable on unlabelled rows so logsumexp has a
+            # defined gradient even when the target tensor has zero columns.
+            compatible = (hits.index_select(1, groups) > 0) | ~labelled[:, None]
+            mass = torch.logsumexp(log_probs.masked_fill(~compatible, -torch.inf), dim=1)
+            per_row = per_row - HIERARCHICAL_WEIGHTS[name] * mass
+        return per_row.masked_fill(~labelled, 0).sum() / labelled.sum().clamp_min(1)
+
     def loss(
         self,
         logits: Tensor,
@@ -279,6 +345,8 @@ class StructuredSyllableHead(nn.Module):
             data_loss = self.marginal_nll(logits, targets, has_label)
         elif mode == "membership":
             data_loss = self.membership_loss(self.membership_logits(logits), targets, has_label)
+        elif mode == "hierarchical":
+            data_loss = self.hierarchical_loss(logits, targets, has_label)
         else:
-            raise ValueError("mode must be 'set' or 'membership'")
+            raise ValueError("mode must be 'set', 'membership' or 'hierarchical'")
         return data_loss + residual_weight_decay * self.embedder.residual_penalty
