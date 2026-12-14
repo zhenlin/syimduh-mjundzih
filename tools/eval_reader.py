@@ -34,6 +34,8 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--split", default="val_in")
     parser.add_argument("--checkpoint", type=Path)
     parser.add_argument("--compare", nargs="+", metavar="NAME=PATH")
+    parser.add_argument("--diagnostic-only", action="store_true",
+                        help="compare validation readers without Mandarin selection, including non-Mandarin models")
     parser.add_argument("--model-name")
     parser.add_argument("--out", type=Path)
     parser.add_argument("--baseline-results", type=Path)
@@ -76,6 +78,8 @@ def _selection_scores(document: dict[str, Any]) -> dict[str, dict[str, float | N
 
 def select_from_file(path: Path) -> dict[str, Any]:
     document = json.loads(path.read_text(encoding="utf-8"))
+    if document.get("diagnostic_only"):
+        raise ValueError("diagnostic comparisons cannot select a reader")
     splits = _result_splits(document)
     leaked = TEST_SPLITS & set(splits)
     if leaked:
@@ -140,6 +144,8 @@ def evaluate_checkpoint(
         model=config.get("model", model_name), grad_checkpoint=config.get("grad_checkpoint", False),
         supervision=config.get("supervision", "reading-only"),
         mandarin_embedding=config.get("mandarin_embedding", "learned"),
+        max_temperature=config.get("max_temperature", 50.0),
+        post_pool_mlp=config.get("post_pool_mlp", False),
         exemplar=config.get("exemplar"),
     )
     model = _model(model_args, iterator.inventories, iterator.num_semantics).to(device_obj)
@@ -175,6 +181,9 @@ def _comparison(args) -> dict[str, Any]:
     from tools.eval_baselines import run_baselines
 
     table = args.data_dir / "characters_v2.parquet"
+    diagnostic = getattr(args, "diagnostic_only", False)
+    if diagnostic and (args.final or not args.compare):
+        raise ValueError("--diagnostic-only requires a validation --compare")
     if args.final:
         if args.manifest is None or args.compare or args.baseline_results or args.checkpoint:
             raise ValueError("--final requires --manifest alone to fix all comparisons")
@@ -211,7 +220,11 @@ def _comparison(args) -> dict[str, Any]:
             raise ValueError("validation comparison requires exactly val_in and val_ood")
         validate_split_hash(result, table)
 
-    if not args.final:
+    if diagnostic:
+        result["diagnostic_only"] = True
+    elif not args.final:
+        if any("mandarin" not in result["splits"][split] for split in splits):
+            raise ValueError("selection requires Mandarin baselines, use --diagnostic-only for other varieties")
         result["baselines"] = {
             key: {split: result["splits"][split]["mandarin"][key]["metrics"] for split in splits}
             for key in BASELINE_NAMES
@@ -230,6 +243,8 @@ def _comparison(args) -> dict[str, Any]:
                 model_name=name, manifest_path=args.manifest, final=args.final,
                 copy_supported_codepoints=_support(result, split),
             )
+            if not diagnostic and "mandarin" not in evaluation["metrics"]:
+                raise ValueError("selection requires a Mandarin head, use --diagnostic-only for other varieties")
             record = {"path": str(path), "sha256": evaluation["checkpoint_sha256"]}
             if result["checkpoints"].setdefault(name, record) != record:
                 raise ValueError(f"checkpoint changed between splits for {name}")
@@ -238,10 +253,12 @@ def _comparison(args) -> dict[str, Any]:
                 if name in rows:
                     raise ValueError(f"duplicate comparison for {name}")
                 reference = rows.get("marginal", {}).get("metrics")
+                if diagnostic and reference is None:
+                    raise ValueError(f"missing validation baseline for {split}/{language}")
                 if reference is not None and any(reference[key] != metrics[key] for key in ("n", "primary_n")):
                     raise ValueError(f"baseline and reader support differ for {split}/{language}")
                 rows[name] = {"metrics": metrics}
-    if not args.final:
+    if not args.final and not diagnostic:
         scores = _selection_scores(result)
         result["selection_results"] = scores
         result["selected_model"] = validate_validation_selection(scores)
@@ -251,6 +268,8 @@ def _comparison(args) -> dict[str, Any]:
 def main() -> None:
     parser = _parser()
     args = parser.parse_args()
+    if args.diagnostic_only and not args.compare:
+        parser.error("--diagnostic-only requires --compare")
     if sum(map(bool, (args.final, args.compare, args.checkpoint, args.select_only))) != 1:
         parser.error("choose one of --checkpoint, --compare, --select-only or --final")
     if args.select_only:

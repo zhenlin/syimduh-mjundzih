@@ -143,6 +143,89 @@ def _train_pooled_checkpoint(data_dir: Path, sdf_cache: Path, out_dir: Path) -> 
     return Path(trained["best"])
 
 
+@pytest.mark.parametrize("variety,joint", [("cantonese", False), ("middle_chinese", False), ("mandarin", True)])
+def test_monolingual_and_joint_memory_validation(tmp_path, variety, joint):
+    old_threads = torch.get_num_threads()
+    torch.set_num_threads(2)
+    try:
+        data, sdf = _synthetic_dataset(tmp_path)
+        extra = {}
+        for language, labels in {
+            "cantonese": ("maa1", "baa1", "daa1", "gaa1"),
+            "middle_chinese": ("明三C文平", "端一東平", "知三東平", "來三鍾平"),
+        }.items():
+            extra[language] = SyllableInventorySpec(
+                variety=language, syllables=labels, feature_names=("initial_idx", "tone_idx"),
+                feature_cardinalities=(4, 1), feature_table=torch.tensor([[i, 0] for i in range(4)]),
+            )
+        write_inventories(extra, data)
+        table = data / "characters_v2.parquet"
+        rows = pq.read_table(table).to_pylist()
+        for row in rows:
+            row["cantonese_syll_idxs"] = [3, 1]
+            row["mc_syll_idxs"] = [0, 2]
+        pq.write_table(pa.Table.from_pylist(rows), table)
+        languages = ["mandarin", *extra] if joint else [variety]
+        common = ["--data-dir", str(data), "--sdf-cache", str(sdf), "--device", "cpu", "--batch-size", "4"]
+        train = train_reader._parser().parse_args([
+            *common, "--out-dir", str(tmp_path / "base"), "--languages", *languages,
+            "--model", "pooled", "--epochs", "1", "--max-temperature", "25", "--post-pool-mlp",
+        ])
+        result = train_reader.run(train)
+        info = json.loads(Path(result["summary"]).read_text())
+        assert info["score_language"] == variety
+        assert info["score_metric"] == ("primary_top5" if joint else "any_attested_top5")
+        fit = fit_exemplar_readout._parser().parse_args([
+            *common, "--out-dir", str(tmp_path / "fit"), "--checkpoint", result["latest"], "--variety", variety,
+        ])
+        summary = fit_exemplar_readout.run(fit)
+        assert summary["fit_metric"] == info["score_metric"]
+        checkpoint = Path(summary["exemplar_checkpoint"])
+        state = torch.load(checkpoint, map_location="cpu", weights_only=False)
+        assert set(state["inventories"]) == set(languages)
+        if not joint:
+            assert summary["train_rows_primary_valid"] == 0
+            assert "any_attested_top5" in summary["metrics"]["clean"]["loco_after"]
+            assert summary["fitted_hyperparameters"]["beta"] == 1
+            vote = state["model_state"]["exemplar_probs"][0]
+            torch.testing.assert_close(vote, torch.tensor([.0, .5, .0, .5] if variety == "cantonese"
+                                                         else [.5, .0, .5, .0]))
+        baselines = eval_baselines.run_baselines(
+            data_dir=data, table_path=table, sdf_cache=sdf, splits=("val_in", "val_ood"),
+            languages=languages, device="cpu",
+        )
+        baseline_path = tmp_path / "baselines.json"
+        baseline_path.write_text(json.dumps(baselines))
+        args = eval_reader._parser().parse_args([
+            *common, "--baseline-results", str(baseline_path), "--diagnostic-only",
+            "--compare", f"base={result['latest']}", f"exemplar={checkpoint}",
+        ])
+        report = eval_reader._comparison(args)
+        assert "selected_model" not in report
+        for split in ("val_in", "val_ood"):
+            for lang in languages:
+                metrics = report["splits"][split][lang]["exemplar"]["metrics"]
+                assert metrics["n"] == 2
+                if lang != "mandarin":
+                    assert metrics["primary_n"] == 0 and metrics["primary_top5"] is None
+                if lang != variety:
+                    assert metrics == report["splits"][split][lang]["base"]["metrics"]
+        args.diagnostic_only = False
+        if not joint:
+            with pytest.raises(ValueError, match="selection requires Mandarin"):
+                eval_reader._comparison(args)
+    finally:
+        torch.set_num_threads(old_threads)
+
+
+def test_set_scoring_ignores_zero_support_and_padding():
+    probs = torch.tensor([[.75, .25, 0.], [.25, .25, .5]])
+    targets = torch.tensor([[2, -1], [0, 2]])
+    metrics = fit_exemplar_readout._score_reading_probs(probs, targets, device=torch.device("cpu"))
+    assert metrics["top1_hits"] == metrics["top5_hits"] == 1
+    assert metrics["nll"] == pytest.approx(-(np.log(1e-12) + np.log(.75)) / 2)
+
+
 def test_exemplar_reader_contract_and_convex_mixture():
     z = torch.zeros((2, 256), dtype=torch.float32)
     z[0, 0] = 1.0

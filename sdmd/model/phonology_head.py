@@ -246,8 +246,9 @@ class StructuredSyllableHead(nn.Module):
         return logits.float() + self.membership_bias.float().to(device=logits.device)
 
     @staticmethod
-    def marginal_nll(logits: Tensor, targets: Tensor, has_label: Tensor) -> Tensor:
-        """Negative log probability of any attested reading; ignores unlabelled rows."""
+    def marginal_nll(logits: Tensor, targets: Tensor, has_label: Tensor, *,
+                     primary_targets: Tensor | None = None) -> Tensor:
+        """Set NLL, optionally averaged with primary NLL on rows with a primary."""
         if logits.ndim != 2 or targets.ndim != 2 or targets.shape[0] != logits.shape[0]:
             raise ValueError("logits and targets must have shapes (B,K) and (B,R)")
         if has_label.shape != (logits.shape[0],) or has_label.dtype != torch.bool:
@@ -255,12 +256,25 @@ class StructuredSyllableHead(nn.Module):
         targets = targets.to(device=logits.device, dtype=torch.long)
         has_label = has_label.to(device=logits.device)
         valid = targets >= 0
+        if primary_targets is not None:
+            if primary_targets.shape != has_label.shape:
+                raise ValueError("primary_targets must have shape (B,)")
+            if logits.dtype in (torch.float16, torch.bfloat16):
+                logits = logits.float()
         log_probs = F.log_softmax(logits, dim=-1)
         safe_targets = targets.clamp_min(0)
         selected = log_probs.gather(1, safe_targets)
         # Keep the logsumexp derivative defined even for fully padded rows.
         selected = selected.masked_fill(~valid, -torch.inf).masked_fill(~has_label[:, None], 0)
         row_nll = -torch.logsumexp(selected, dim=1).masked_fill(~has_label, 0)
+        if primary_targets is not None:
+            # Combine before reduction so a missing primary leaves the row's
+            # weight and its full set objective unchanged.
+            primary = primary_targets.to(device=logits.device, dtype=torch.long)
+            use_primary = has_label & (primary >= 0)
+            index = primary.masked_fill(~use_primary, 0)
+            primary_nll = -log_probs.gather(1, index[:, None]).squeeze(1)
+            row_nll = torch.where(use_primary, 0.5 * (row_nll + primary_nll), row_nll)
         return row_nll.sum() / has_label.sum().clamp_min(1)
 
     @staticmethod
@@ -339,14 +353,17 @@ class StructuredSyllableHead(nn.Module):
         has_label: Tensor,
         *,
         mode: str = "set",
+        primary_targets: Tensor | None = None,
         residual_weight_decay: float = 1e-2,
     ) -> Tensor:
         if mode == "set":
             data_loss = self.marginal_nll(logits, targets, has_label)
+        elif mode == "primary-set":
+            data_loss = self.marginal_nll(logits, targets, has_label, primary_targets=primary_targets)
         elif mode == "membership":
             data_loss = self.membership_loss(self.membership_logits(logits), targets, has_label)
         elif mode == "hierarchical":
             data_loss = self.hierarchical_loss(logits, targets, has_label)
         else:
-            raise ValueError("mode must be 'set', 'membership' or 'hierarchical'")
+            raise ValueError("mode must be 'set', 'primary-set', 'membership' or 'hierarchical'")
         return data_loss + residual_weight_decay * self.embedder.residual_penalty

@@ -141,3 +141,40 @@ def test_compact_embedding_checkpoint_runs_and_evaluates(tmp_path):
         assert result["checkpoint_sha256"]
     finally:
         torch.set_num_threads(old_threads)
+
+
+def test_ema_restores_live_weights_and_exports_the_validation_model(tmp_path):
+    old_threads = torch.get_num_threads()
+    torch.set_num_threads(2)
+    try:
+        data_dir, sdf_cache = _synthetic_data(tmp_path)
+
+        def train(dest, epochs, resume=None):
+            args = _args(data_dir, sdf_cache, tmp_path / dest, epochs=epochs, resume=resume)
+            args.ema_decay = 0.995
+            args.post_pool_mlp = True
+            args.max_temperature = 25.0
+            args.reading_loss = "primary-set"
+            args.batch_size = 2
+            return run(args)
+
+        initial = train("initial", 1)
+        resumed = train("resumed", 2, initial["latest"])
+        uninterrupted = train("uninterrupted", 2)
+        after = torch.load(resumed["latest"], map_location="cpu", weights_only=False)
+        full = torch.load(uninterrupted["latest"], map_location="cpu", weights_only=False)
+        assert after["global_step"] == full["global_step"] == 4
+        assert after["config"]["ema_decay"] == 0.995 and after["config"]["max_temperature"] == 25
+        assert after["validation_metrics"] == full["validation_metrics"]
+        assert not torch.equal(after["online_model_state"]["reading_projection.1.weight"],
+                               after["model_state"]["reading_projection.1.weight"])
+        for field in ("model_state", "online_model_state"):
+            for name, tensor in full[field].items():
+                assert torch.equal(after[field][name], tensor), name
+        for key in ("latest", "best"):
+            saved = torch.load(resumed[key], map_location="cpu", weights_only=False)
+            evaluated = evaluate_checkpoint(Path(resumed[key]), split="val_in", data_dir=data_dir,
+                                            sdf_cache=sdf_cache, device="cpu", batch_size=2, seed=407)
+            assert evaluated["metrics"] == saved["validation_metrics"]["val_in"]
+    finally:
+        torch.set_num_threads(old_threads)

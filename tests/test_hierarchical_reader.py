@@ -69,3 +69,37 @@ def test_pooled_reader_hierarchical_objective_forward_backward():
     losses["total"].backward()
     assert model.heads["mandarin"].embedder.E_syll.weight.grad is not None
     assert torch.isfinite(model.heads["mandarin"].embedder.E_syll.weight.grad).all()
+
+
+def test_primary_set_anchors_only_known_mandarin_primaries():
+    model = PooledPhonologyReader({
+        variety: _inventory(variety, ("a", "b", "c", "d"))
+        for variety in ("mandarin", "cantonese", "middle_chinese")
+    })
+    batch = _batch()
+    batch.mandarin_primary[:] = torch.tensor([1, -1])
+    batch.mandarin_targets[1, 1] = 3
+    batch.cantonese_targets[0, 1] = 1
+    output = model(batch.sdf)
+    losses = reader_loss(model, output, batch, reading_loss="primary-set")
+    logp = output.logits["mandarin"].log_softmax(1)
+    first = -0.5 * (logp[0, 1] + logp[0, :2].logsumexp(0))
+    second = -logp[1, 2:].logsumexp(0)
+    expected = (first + second) / 2 + 0.01 * model.heads["mandarin"].embedder.residual_penalty
+    torch.testing.assert_close(losses["mandarin"], expected)
+    plain = reader_loss(model, output, batch, reading_loss="set")
+    for variety in ("cantonese", "middle_chinese"):
+        torch.testing.assert_close(losses[variety], plain[variety])
+    losses["total"].backward()
+    assert torch.isfinite(model.backbone.projection.weight.grad).all()
+
+
+def test_primary_set_masks_unlabelled_rows_and_uses_full_precision():
+    head = PooledPhonologyReader({"mandarin": _inventory("mandarin", ("a", "b", "c"))}).heads["mandarin"]
+    scores = torch.tensor([[0., 1., 2.], [3., -2., 0.]], dtype=torch.bfloat16, requires_grad=True)
+    masked = torch.zeros(2, dtype=torch.bool)
+    loss = head.loss(scores, torch.full((2, 0), -1), masked, mode="primary-set",
+                     primary_targets=torch.tensor([-1, -1]), residual_weight_decay=0)
+    assert loss.dtype == torch.float32 and loss.item() == 0
+    loss.backward()
+    assert not scores.grad.count_nonzero()

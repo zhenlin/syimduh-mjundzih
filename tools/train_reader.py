@@ -13,6 +13,7 @@ from typing import Any
 
 import numpy as np
 import torch
+from torch.optim.swa_utils import AveragedModel, get_ema_multi_avg_fn
 
 from sdmd.eval.reader_protocol import evaluate_reader_batches, validate_reader_data
 from sdmd.model.device import (
@@ -33,7 +34,13 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--model", choices=("pooled", "slot"), default="slot")
     parser.add_argument("--languages", nargs="+", choices=("mandarin", "cantonese", "middle_chinese"), default=["mandarin"])
     parser.add_argument("--supervision", choices=("reading-only", "structured"), default="reading-only")
-    parser.add_argument("--reading-loss", choices=("set", "membership", "hierarchical"), default="set")
+    parser.add_argument("--reading-loss", choices=("set", "membership", "hierarchical", "primary-set"), default="set")
+    parser.add_argument("--ema-decay", type=float, default=0.0,
+                        help="exponential weight averaging after optimiser steps for validation and inference (0 disables)")
+    parser.add_argument("--max-temperature", type=float, default=50.0,
+                        help="upper bound on the learned cosine logit scale (at least 10)")
+    parser.add_argument("--post-pool-mlp", action="store_true",
+                        help="project pooled features through LayerNorm, Linear, GELU and 20%% dropout")
     parser.add_argument(
         "--mandarin-embedding", choices=("learned", "compact"), default="learned",
         help="use learned Mandarin vectors (default) or fixed 32-dimensional phonological vectors",
@@ -105,6 +112,9 @@ def _config(args):
         "grad_checkpoint": args.grad_checkpoint, "compile": args.compile,
         "component_scale_px": _component_scale(args),
         "glyph_squeeze": getattr(args, "glyph_squeeze", False),
+        "ema_decay": getattr(args, "ema_decay", 0.0),
+        "max_temperature": getattr(args, "max_temperature", 50.0),
+        "post_pool_mlp": getattr(args, "post_pool_mlp", False),
     }
     if args.reading_loss == "hierarchical":
         from sdmd.model.phonology_head import HIERARCHICAL_WEIGHTS
@@ -133,7 +143,8 @@ def _iterator(args, split: str, device: torch.device):
 
 
 def _validate_resume_config(args, saved_config: dict) -> None:
-    legacy_defaults = {"component_scale_px": 0.0, "glyph_squeeze": False, "mandarin_embedding": "learned"}
+    legacy_defaults = {"component_scale_px": 0.0, "glyph_squeeze": False, "mandarin_embedding": "learned",
+                       "ema_decay": 0.0, "max_temperature": 50.0, "post_pool_mlp": False}
     for key, current in _config(args).items():
         # Older checkpoints imply the original augmentation and learned embedding.
         expected = saved_config.get(key, legacy_defaults.get(key))
@@ -146,12 +157,19 @@ def _validate_resume_config(args, saved_config: dict) -> None:
 
 
 def _model(args, inventories, num_semantics: int) -> torch.nn.Module:
+    post_pool = getattr(args, "post_pool_mlp", False)
+    cap = getattr(args, "max_temperature", 50.0)
+    if not math.isfinite(cap) or cap < 10:
+        raise ValueError("max_temperature must be finite and at least 10")
+    if post_pool and args.model != "pooled":
+        raise ValueError("--post-pool-mlp requires --model pooled")
     if args.model == "pooled":
         from sdmd.model.pooled_reader import PooledPhonologyReader
 
         model = PooledPhonologyReader(
             inventories, num_semantics=num_semantics, supervision=args.supervision,
             mandarin_embedding=getattr(args, "mandarin_embedding", "learned"),
+            post_pool_mlp=post_pool,
         )
     else:
         from sdmd.model.reader import SpatialPhonologyReader
@@ -160,7 +178,9 @@ def _model(args, inventories, num_semantics: int) -> torch.nn.Module:
             inventories, num_semantics=num_semantics, supervision=args.supervision,
             mandarin_embedding=getattr(args, "mandarin_embedding", "learned"),
         )
-    model.backbone.grad_checkpoint = args.grad_checkpoint
+    for head in model.heads.values():
+        head.max_temperature = cap
+    model.backbone.grad_checkpoint = getattr(args, "grad_checkpoint", False)
     exemplar = getattr(args, "exemplar", None)
     if exemplar is not None:
         if not isinstance(exemplar, dict):
@@ -220,7 +240,8 @@ def _evaluate(model, iterator, inventories, languages, epoch: int, *, structured
     return metrics
 
 
-def _checkpoint(model, optimizer, *, args, iterator, epoch, batch_index, global_step, best_score, metrics):
+def _checkpoint(model, optimizer, *, args, iterator, epoch, batch_index, global_step, best_score, metrics,
+                ema: AveragedModel | None = None):
     from sdmd.model.reader import loss_weights
 
     inventories = {
@@ -233,7 +254,10 @@ def _checkpoint(model, optimizer, *, args, iterator, epoch, batch_index, global_
         for name, spec in iterator.inventories.items()
     }
     return {
-        "model_state": model.state_dict(),
+        # Every inference consumer loads model_state. The optimiser must resume
+        # with the live parameters that produced its moments.
+        "model_state": (ema.module if ema is not None else model).state_dict(),
+        **({"online_model_state": model.state_dict()} if ema is not None else {}),
         "optimizer_state": optimizer.state_dict(),
         "config": _config(args),
         "inventories": inventories,
@@ -253,12 +277,23 @@ def _checkpoint(model, optimizer, *, args, iterator, epoch, batch_index, global_
 
 
 def run(args) -> dict[str, Any]:
+    decay = getattr(args, "ema_decay", 0.0)
+    if not 0.0 <= decay < 1.0:
+        raise ValueError("--ema-decay must be in [0, 1)")
     if args.epochs < 1 or args.batch_size < 1 or args.grad_accum < 1 or args.profile_steps < 0:
         raise ValueError("epochs, batch size and gradient accumulation must be positive; profile steps cannot be negative")
     if len(set(args.languages)) != len(args.languages):
         raise ValueError("languages must be unique")
-    if "mandarin" not in args.languages:
-        raise ValueError("reader checkpoint selection requires the Mandarin inventory")
+    if "mandarin" in args.languages:
+        score_language, score_metric = "mandarin", "primary_top5"
+    elif len(args.languages) == 1:
+        # Neither Cantonese nor Middle Chinese has a designated primary.
+        # This local diagnostic checkpoint is ineligible for G1 selection.
+        score_language, score_metric = args.languages[0], "any_attested_top5"
+        if args.reading_loss in {"hierarchical", "primary-set"}:
+            raise ValueError("this loss requires Mandarin supervision")
+    else:
+        raise ValueError("multi-variety checkpoint selection requires Mandarin")
     if args.supervision == "reading-only" and args.no_localisation:
         raise ValueError("--no-localisation is only meaningful with structured supervision")
     if args.supervision == "structured" and not getattr(args, "experimental_structured", False):
@@ -284,6 +319,7 @@ def run(args) -> dict[str, Any]:
     if device.type == "cuda":
         model = model.to(memory_format=torch.channels_last)
     optimizer = _optimiser(model, args.learning_rate, args.weight_decay, device)
+    ema = AveragedModel(model, multi_avg_fn=get_ema_multi_avg_fn(decay)) if decay else None
     forward_model = torch.compile(model) if args.compile else model
     if args.resume:
         state = torch.load(args.resume, map_location="cpu", weights_only=False)
@@ -300,7 +336,14 @@ def run(args) -> dict[str, Any]:
         global_step = int(state["global_step"])
         if start_epoch < 0 or start_epoch > args.epochs or not 0 <= resume_batch <= len(train_iter) or global_step < 0:
             raise ValueError("resume checkpoint has invalid epoch, batch or optimiser step")
-        model.load_state_dict(state["model_state"])
+        if ema is not None:
+            if "online_model_state" not in state:
+                raise ValueError("EMA resume requires online_model_state")
+            ema.module.load_state_dict(state["model_state"])
+            ema.n_averaged.fill_(global_step)
+            model.load_state_dict(state["online_model_state"])
+        else:
+            model.load_state_dict(state["model_state"])
         optimizer.load_state_dict(state["optimizer_state"])
         rng_state = state.get("rng_state", {})
         if rng_state:
@@ -330,6 +373,8 @@ def run(args) -> dict[str, Any]:
             if (step + 1) % args.grad_accum == 0 or step + 1 == args.profile_steps:
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
                 optimizer.step()
+                if ema is not None:
+                    ema.update_parameters(model)
                 optimizer.zero_grad(set_to_none=True)
             measured.append(float(loss.detach()))
             profiler.record(batch.sdf.shape[0])
@@ -387,46 +432,49 @@ def run(args) -> dict[str, Any]:
             if step_boundary:
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
                 optimizer.step()
+                if ema is not None:
+                    ema.update_parameters(model)
                 optimizer.zero_grad(set_to_none=True)
                 global_step += 1
             if global_step and global_step % 2000 == 0 and step_boundary:
                 payload = _checkpoint(model, optimizer, args=args, iterator=train_iter, epoch=epoch,
                                       batch_index=batch_index + 1, global_step=global_step,
-                                      best_score=best_score, metrics={})
+                                      best_score=best_score, metrics={}, ema=ema)
                 torch.save(payload, latest_path)
         resume_batch = 0
         val_metrics = {
             split: _evaluate(
-                model, iterator, inventories, args.languages, epoch=epoch,
+                ema.module if ema is not None else model, iterator, inventories, args.languages, epoch=epoch,
                 structured=args.supervision == "structured",
             )
             for split, iterator in validation.items()
         }
-        score = val_metrics["val_in"]["mandarin"].get("primary_top5")
+        score = val_metrics["val_in"][score_language].get(score_metric)
         score = float(score) if score is not None else -math.inf
         payload = _checkpoint(model, optimizer, args=args, iterator=train_iter, epoch=epoch + 1,
                               batch_index=0, global_step=global_step, best_score=max(best_score, score),
-                              metrics=val_metrics)
+                              metrics=val_metrics, ema=ema)
         torch.save(payload, latest_path)
         if score > best_score:
             best_score = score
             payload["best_val_in"] = best_score
             torch.save(payload, args.out_dir / "best_val_in.pt")
         epoch_result = {"epoch": epoch + 1, "global_step": global_step,
-                        "val_in_primary_top5": score if math.isfinite(score) else None,
-                        "val_ood_primary_top5": val_metrics["val_ood"]["mandarin"].get("primary_top5")}
+                        f"val_in_{score_metric}": score if math.isfinite(score) else None,
+                        f"val_ood_{score_metric}": val_metrics["val_ood"][score_language].get(score_metric)}
         training_history.append(epoch_result)
         print(json.dumps(epoch_result, sort_keys=True), flush=True)
     profile = profiler.stop()
     summary = {**profile, "config": _config(args),
                "gpu_hours": profile["elapsed_seconds"] / 3600 if device.type == "cuda" else 0,
                "split_sha256": train_iter.split_sha256, "epochs": training_history,
-               "best_val_in_primary_top5": best_score if math.isfinite(best_score) else None,
+               "score_language": score_language, "score_metric": score_metric,
+               f"best_val_in_{score_metric}": best_score if math.isfinite(best_score) else None,
                "global_step": global_step, "device": str(device)}
     (args.out_dir / "training_summary.json").write_text(
         json.dumps(summary, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )
-    return {"best_val_in": summary["best_val_in_primary_top5"], "global_step": global_step,
+    return {"best_val_in": summary[f"best_val_in_{score_metric}"], "global_step": global_step,
             "latest": str(latest_path), "best": str(best_path) if best_path.exists() else None,
             "summary": str(args.out_dir / "training_summary.json")}
 

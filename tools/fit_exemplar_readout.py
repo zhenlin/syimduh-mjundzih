@@ -35,6 +35,8 @@ DEFAULT_SDF = Path("data/cache/sdf_128_shs_tc_regular")
 MEM_TEMPERATURE_GRID = (12.0, 18.0, 25.0, 35.0, 50.0)
 BETA_GRID = (0.15, 0.30, 0.50, 0.75, 1.0)
 TOP_K_GRID = (5, 10, 20, 50, 128)
+READING_FIELDS = {"mandarin": "mandarin_syll_idxs", "cantonese": "cantonese_syll_idxs",
+                  "middle_chinese": "mc_syll_idxs"}
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -44,7 +46,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--sdf-cache", type=Path, default=DEFAULT_SDF)
     parser.add_argument("--split-manifest", type=Path)
     parser.add_argument("--out-dir", type=Path, default=Path("runs/exemplar_reader"))
-    parser.add_argument("--variety", choices=("mandarin",), default="mandarin")
+    parser.add_argument("--variety", choices=tuple(READING_FIELDS), default="mandarin")
     parser.add_argument("--device", default="auto")
     parser.add_argument("--batch-size", type=int, default=256)
     parser.add_argument("--seed", type=int, default=20261212)
@@ -76,6 +78,7 @@ def _load_train_context(
         raise ValueError("checkpoint already contains an exemplar configuration")
 
     supervision = config.get("supervision", "reading-only")
+    field = READING_FIELDS[variety]
     columns = [
         "codepoint",
         "glyph_cache_idx",
@@ -83,9 +86,10 @@ def _load_train_context(
         "variant_cluster_id",
         "family_key",
         "family_tags",
-        "mandarin_syll_idxs",
-        "mandarin_primary_idx",
+        field,
     ]
+    if variety == "mandarin":
+        columns.append("mandarin_primary_idx")
     if supervision == "structured":
         columns.append("mmah_semantic")
 
@@ -127,15 +131,16 @@ def _load_train_context(
 
     num_syllables = len(inventories[variety].syllables)
     labelled_rows = sorted(
-        (row for row in rows if row.get("mandarin_syll_idxs")),
+        (row for row in rows if row.get(field)),
         key=lambda row: int(row["codepoint"]),
     )
     if not labelled_rows:
-        raise ValueError("training split has no Mandarin-labelled rows for exemplar fitting")
+        raise ValueError(f"training split has no {variety}-labelled rows for exemplar fitting")
     for row in labelled_rows:
-        sylls = [int(s) for s in row["mandarin_syll_idxs"]]
+        sylls = list(dict.fromkeys(int(s) for s in row[field]))
+        row["readings"] = sylls
         if any(s < 0 or s >= num_syllables for s in sylls):
-            raise ValueError("mandarin_syll_idxs contains an invalid inventory index")
+            raise ValueError(f"{field} contains an invalid inventory index")
         primary = row.get("mandarin_primary_idx")
         if primary is not None and int(primary) >= num_syllables:
             raise ValueError("mandarin_primary_idx is outside the Mandarin inventory")
@@ -202,7 +207,7 @@ def _build_cluster_bank(
         c = int(cluster_of[i])
         centroids[c] += z_clean[i]
 
-        readings = list(dict.fromkeys(int(s) for s in row["mandarin_syll_idxs"]))
+        readings = row["readings"]
         uniform_row = torch.zeros((num_syllables,), dtype=torch.float32)
         uniform_row[readings] = 1.0 / len(readings)
 
@@ -336,17 +341,17 @@ def _aggregate_neighbour_probs(
     return out
 
 
-def _score_primary_probs(
+def _score_reading_probs(
     probs: Tensor,
     targets: Tensor,
     *,
     device: torch.device,
     chunk_size: int = 2048,
 ) -> dict[str, float | int | None]:
-    """Compute top-1, top-5 (via stable _topk) and primary NLL on primary-valid rows."""
+    """Score one primary per row or a padded set of equally valid readings."""
     n = int(targets.shape[0])
     if n == 0:
-        return {"n": 0, "top1_hits": 0, "top5_hits": 0, "primary_top1": None, "primary_top5": None, "primary_nll": None}
+        return {"n": 0, "top1_hits": 0, "top5_hits": 0, "top1": None, "top5": None, "nll": None}
     top1_hits = 0
     top5_hits = 0
     nll_sum = 0.0
@@ -355,17 +360,21 @@ def _score_primary_probs(
         p_c = probs[start:end].to(device)
         t_c = targets[start:end].to(device)
         top5 = _topk(p_c, 5)
-        top1_hits += int((top5[:, 0] == t_c).sum().item())
-        top5_hits += int((top5 == t_c[:, None]).any(dim=1).sum().item())
-        rows = torch.arange(end - start, device=device)
-        nll_sum += float(-p_c[rows, t_c].clamp_min(1e-12).log().sum().item())
+        if t_c.ndim == 1:
+            t_c = t_c[:, None]
+        hits = (top5[:, :, None] == t_c[:, None, :]).any(dim=2)
+        hits &= p_c.gather(1, top5) > 0
+        top1_hits += int(hits[:, 0].sum().item())
+        top5_hits += int(hits.any(dim=1).sum().item())
+        mass = p_c.gather(1, t_c.clamp_min(0)).masked_fill(t_c < 0, 0).sum(dim=1)
+        nll_sum += float(-mass.clamp_min(1e-12).log().sum().item())
     return {
         "n": n,
         "top1_hits": top1_hits,
         "top5_hits": top5_hits,
-        "primary_top1": top1_hits / n,
-        "primary_top5": top5_hits / n,
-        "primary_nll": nll_sum / n,
+        "top1": top1_hits / n,
+        "top5": top5_hits / n,
+        "nll": nll_sum / n,
     }
 
 
@@ -374,21 +383,24 @@ def _fit_step_a_exemplar(
     loco_top_idx: Tensor,
     cluster_primary: Tensor,
     cluster_uniform: Tensor,
-    primary_targets: Tensor,
+    targets: Tensor,
     step_a_mask: Tensor,
     *,
     num_clusters: int,
     device: torch.device,
 ) -> tuple[float, float, int]:
     """Grid-search (mem_temperature, beta, top_k) on clean LOCO retrieval."""
+    # For varieties without primaries, every labelled glyph votes uniformly
+    # over its attested readings. Only the scale and neighbourhood size vary.
+    betas = BETA_GRID if targets.ndim == 1 else (1.0,)
     if num_clusters <= 1:
-        return 25.0, 0.3, 1
+        return 25.0, 0.3 if targets.ndim == 1 else 1.0, 1
     if not bool(step_a_mask.any()):
-        return 25.0, 0.3, min(32, max(1, num_clusters - 1))
+        return 25.0, 0.3 if targets.ndim == 1 else 1.0, min(32, num_clusters - 1)
 
     sims_v = loco_top_sims[step_a_mask]
     idx_v = loco_top_idx[step_a_mask]
-    targets_v = primary_targets[step_a_mask]
+    targets_v = targets[step_a_mask]
 
     top_k_candidates = tuple(dict.fromkeys(min(k, max(1, num_clusters - 1)) for k in TOP_K_GRID))
     best_score: tuple[int, float] | None = None
@@ -398,16 +410,16 @@ def _fit_step_a_exemplar(
         sims_k = sims_v[:, :k]
         idx_k = idx_v[:, :k]
         for mem_temp in MEM_TEMPERATURE_GRID:
-            p_prim = _aggregate_neighbour_probs(
-                sims_k, idx_k, cluster_primary, mem_temperature=mem_temp, device=device,
-            )
             p_unif = _aggregate_neighbour_probs(
                 sims_k, idx_k, cluster_uniform, mem_temperature=mem_temp, device=device,
             )
-            for beta in BETA_GRID:
+            p_prim = _aggregate_neighbour_probs(
+                sims_k, idx_k, cluster_primary, mem_temperature=mem_temp, device=device,
+            ) if targets.ndim == 1 else p_unif
+            for beta in betas:
                 p_mem = (1.0 - beta) * p_prim + beta * p_unif
-                metrics = _score_primary_probs(p_mem, targets_v, device=device)
-                score = (int(metrics["top5_hits"]), -float(metrics["primary_nll"]))
+                metrics = _score_reading_probs(p_mem, targets_v, device=device)
+                score = (int(metrics["top5_hits"]), -float(metrics["nll"]))
                 if best_score is None or score > best_score:
                     best_score = score
                     best_params = (float(mem_temp), float(beta), int(k))
@@ -521,8 +533,8 @@ def _evaluate_summary_block(
     p_mem_lofo: Tensor,
     s_in: Tensor,
     s_ood: Tensor,
-    primary_targets: Tensor,
-    primary_valid: Tensor,
+    targets: Tensor,
+    valid: Tensor,
     cal_mask: Tensor,
     target_loco_entropy_nats: float,
     hyperparams: dict[str, Any],
@@ -551,15 +563,16 @@ def _evaluate_summary_block(
     )
 
     def _clean_metrics(probs: Tensor, alpha_vec: Tensor | None = None) -> dict[str, Any]:
-        scored = _score_primary_probs(probs[primary_valid], primary_targets[primary_valid], device=device)
+        scored = _score_reading_probs(probs[valid], targets[valid], device=device)
+        prefix = "primary" if targets.ndim == 1 else "any_attested"
         out: dict[str, Any] = {
-            "primary_n": scored["n"],
-            "primary_top1": scored["primary_top1"],
-            "primary_top5": scored["primary_top5"],
-            "primary_nll": scored["primary_nll"],
+            f"{prefix}_n": scored["n"],
+            f"{prefix}_top1": scored["top1"],
+            f"{prefix}_top5": scored["top5"],
+            "primary_nll" if targets.ndim == 1 else "set_nll": scored["nll"],
         }
         if alpha_vec is not None:
-            out["mean_alpha"] = float(alpha_vec[primary_valid].mean().item()) if bool(primary_valid.any()) else None
+            out["mean_alpha"] = float(alpha_vec[valid].mean().item()) if bool(valid.any()) else None
         return out
 
     return {
@@ -602,6 +615,8 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         grad_checkpoint=False,
         supervision=config.get("supervision", "reading-only"),
         mandarin_embedding=config.get("mandarin_embedding", "learned"),
+        max_temperature=config.get("max_temperature", 50.0),
+        post_pool_mlp=config.get("post_pool_mlp", False),
     )
     base_model = _model(model_args, inventories, len(semantic_vocab)).to(device)
     if device.type == "cuda":
@@ -610,14 +625,18 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     base_model.eval()
 
     num_syllables = len(inventories[args.variety].syllables)
-    primary_targets = torch.tensor(
-        [
-            int(row["mandarin_primary_idx"]) if row.get("mandarin_primary_idx") is not None else -1
-            for row in labelled_rows
-        ],
-        dtype=torch.long,
-    )
-    primary_valid = primary_targets >= 0
+    if args.variety == "mandarin":
+        targets = torch.tensor([
+            int(r["mandarin_primary_idx"]) if r.get("mandarin_primary_idx") is not None else -1
+            for r in labelled_rows
+        ], dtype=torch.long)
+        valid = targets >= 0
+    else:
+        targets = torch.nn.utils.rnn.pad_sequence(
+            [torch.tensor(r["readings"], dtype=torch.long) for r in labelled_rows],
+            batch_first=True, padding_value=-1,
+        )
+        valid = (targets >= 0).any(dim=1)
 
     profiler = PeakMemoryProfiler(device).start()
 
@@ -649,14 +668,14 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     )
 
     # 4. Step A: fit (mem_temperature, beta, top_k) on in-family-supported LOCO rows.
-    in_family_valid = primary_valid & clean_retrieval["has_same_family_other"]
-    step_a_mask = in_family_valid if int(in_family_valid.sum().item()) >= 4 else primary_valid
+    in_family_valid = valid & clean_retrieval["has_same_family_other"]
+    step_a_mask = in_family_valid if int(in_family_valid.sum().item()) >= 4 else valid
     mem_temperature, beta, top_k = _fit_step_a_exemplar(
         clean_retrieval["loco_top_sims"],
         clean_retrieval["loco_top_idx"],
         cluster_primary,
         cluster_uniform,
-        primary_targets,
+        targets,
         step_a_mask,
         num_clusters=num_clusters,
         device=device,
@@ -714,8 +733,8 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         p_mem_lofo=p_mem_lofo,
         s_in=clean_retrieval["s_in"],
         s_ood=clean_retrieval["s_ood"],
-        primary_targets=primary_targets,
-        primary_valid=primary_valid,
+        targets=targets,
+        valid=valid,
         cal_mask=cal_mask,
         target_loco_entropy_nats=target_loco_entropy_nats,
         hyperparams=fitted_hyperparameters,
@@ -780,7 +799,8 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         "device": str(device),
         "seed": args.seed,
         "train_rows_labelled": len(labelled_rows),
-        "train_rows_primary_valid": int(primary_valid.sum().item()),
+        "train_rows_primary_valid": int(valid.sum().item()) if args.variety == "mandarin" else 0,
+        "fit_metric": "primary_top5" if args.variety == "mandarin" else "any_attested_top5",
         "num_clusters": int(num_clusters),
         "num_syllables": int(num_syllables),
         "fitted_hyperparameters": fitted_hyperparameters,

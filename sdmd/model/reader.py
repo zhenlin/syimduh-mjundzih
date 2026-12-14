@@ -223,10 +223,13 @@ def reader_loss(model: nn.Module, output: ReaderOutput, batch: GlyphBatch, *,
     losses: dict[str, Tensor] = {}
     for name, head in model.heads.items():
         field = "mc" if name == "middle_chinese" else name
+        mode = reading_loss
+        if name != "mandarin" and mode in {"hierarchical", "primary-set"}:
+            mode = "set"
         losses[name] = head.loss(
             output.logits[name], getattr(batch, f"{field}_targets"),
             getattr(batch, f"{field}_mask"),
-            mode="set" if reading_loss == "hierarchical" and name != "mandarin" else reading_loss,
+            mode=mode, primary_targets=batch.mandarin_primary if mode == "primary-set" else None,
         )
     if getattr(model, "supervision", "reading-only") == "structured":
         if "semantic" in output.logits:
