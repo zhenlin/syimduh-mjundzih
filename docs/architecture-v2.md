@@ -63,7 +63,7 @@ flowchart LR
     Vec -->|"render outline as SDF"| Enc
 ```
 
-The diagram shows the planned generator and the selected reader. Only inventories, feature definitions and indices are shared. Before curation, freeze the reader and its thresholds. The generator never shares trainable parameters with the reader. The reader's scores can guide curation. An independent test of the reader uses attested characters and controlled interventions. A separate test of the generator compares refinements with actual font glyphs.
+The diagram shows the [flow generator](./development-environment.md#7-training-and-sampling-the-flow-generator) and the selected reader. Only inventories, feature definitions and indices are shared. Before curation, freeze the reader and its thresholds. The generator never shares trainable parameters with the reader. The reader's scores can guide curation. An independent test of the reader uses attested characters and controlled interventions. A separate test of the generator compares refinements with actual font glyphs.
 
 ---
 
@@ -110,7 +110,9 @@ Replace `384×384` 1-bit pixel masks with `128×128` **clamped signed distance f
 - Extracting the zero-level contour $\{p : \phi(p) = 0\}$ by marching squares yields sharp SVG outlines without greyscale halos. A sharp contour can still trace a malformed stroke, so well-formedness is judged on the rendered contour, not assumed from sharpness.
 
 ### 4.2 End-to-end generator (Regime B): rectified flow-matching U-Net
-Train a compact ~12M parameter U-Net (`2×2` pixel-unshuffle stem so no convolution runs at full `128×128` resolution, residual blocks at `64×64` down to `8×8`, and 2D self-attention at `16×16` and `8×8`), sized to train overnight on the RTX 3060, on eligible glyphs from the 29,868 CJK unified ideographs covered by `SourceHanSansTC-Regular` (BMP, Extension A and the supplementary ranges, excluding compatibility ideographs) using **rectified flow matching**:
+The original generator uses a 13-million-parameter U-Net. A lossless pixel unshuffle groups each 2×2 patch into channels, so convolutions start at 64×64. Residual blocks work down to 8×8 and back up, with spatial self-attention and cross-attention to the conditioning tokens at 16×16 and 8×8. A final pixel shuffle restores the 128×128 grid. The two end-to-end modes use the 18,063 training glyphs from the 29,868 ideographs in the Source Han Sans TC Regular cache.
+
+The [v2.2 experiment](./development-environment.md#stroke-conditioned-generation) asks whether dense characters benefit from finer spatial attention and an explicit stroke budget. It builds on v2.1's wider encoder and decoder and script condition. At 32×32, 16×16 and 8×8 the attention queries and keys include the location of each token. The values carry its visual features. The model can learn where to place parallel strokes while remaining free to invent new components. The stroke budget is a learned cue. Its effect on the number and arrangement of visible strokes needs to be measured.
 - Linearly interpolate $x_t = (1 - t) x_0 + t x_1$ between Gaussian noise $x_0 \sim \mathcal{N}(0, I)$ and ground-truth SDF $x_1 = \phi$, predicting velocity $v_\theta(x_t, t, c) \approx x_1 - x_0$ with the plain (unweighted) mean squared error. Boundary-weighted losses change the optimal velocity field and are tested only as a separate ablation.
 - **Why flow matching should help with v0's blur**: iterative ODE integration (25–40 Euler or Heun steps) can commit to one discrete layout rather than averaging modes, unlike a factorised pixel likelihood. This is a hypothesis tested by the pilot.
 - **Morphing**: spherical linear interpolation $\operatorname{slerp}(x_0^{(A)}, x_0^{(B)}, \lambda)$ between noise seeds, or between ODE-inverted latents of real characters. Inversion is verified first by regenerating real glyphs from their inverted latents and measuring the reconstruction error; morphs are only interpreted once that error is small.
@@ -152,7 +154,7 @@ To test whether the reader recognises the phonetic role, use [matched component 
 ## 6. Pillar 4: generation, curation and evaluation
 
 ### Workflow 1: unconditional hallucination, curation and dictionary entry
-1. Sample candidate SDFs $\hat{\phi}$ (unconditionally in Regime B, or from new combinations in Regime A) and vectorise their zero-level contours. All later checks run on the SDF re-rendered from the final contour, so nothing depends on SDF values invisible in the output.
+1. Sample candidate SDFs $\hat{\phi}$ (from noise in Regime B, or from new combinations in Regime A) and vectorise their zero-level contours. Use the SDF re-rendered from each SVG for visual matching and reading. Keep the raw field to check for pruned specks and diagnose shallow gradients around strokes. Compare gradient measurements within bands of similar contour length. These diagnostics leave the gallery criteria unchanged.
 2. **Novelty**: compare against the reference corpus (stated explicitly: the Unicode 13.0 ideographs in `SourceHanSansTC-Regular`) with canonicalised, region-aware IDS at several decomposition depths (Regime A) and with visual nearest neighbours that are robust to small shifts and weight changes; deduplicate the generated set. Visual similarity is kept separate from sound similarity, so a new character may legitimately share a phonetic with an existing one.
 3. **Well-formedness**: ink fraction and connected-component bounds calibrated on the distribution of real glyphs, not fixed by hand (a real `一` has only 5.6% ink at `128²`).
 4. **Model confidence.** Calibrate top-five syllable mass and rime entropy on within-family validation glyphs. Even a confident suggestion can be wrong.

@@ -24,7 +24,7 @@ Before modifying models or data pipelines, read:
 ## Agent roles and delegation
 
 - **Main agent responsibilities**: The main agent is always directly responsible for **planning** and **documentation** (including `docs/`, `agent-notes/`, and `AGENTS.md`). Do not delegate planning or documentation to sub-agents.
-- **Sub-agent delegation**: Delegate routine engineering work—such as coding, refactoring, data-processing scripts, and testing—to `luna`, `haiku`, or `hydrogen` sub-agents at `high` reasoning effort, whichever the harness provides (in Claude Code: a `general-purpose` agent with model `haiku` and effort `high`). The main agent reviews and tests the result before accepting it.
+- **Sub-agent delegation**: Delegate routine engineering work—such as coding, refactoring, data-processing scripts, and testing—to `luna`, `haiku`, or `hydrogen` sub-agents at `high` reasoning effort, whichever the harness provides (in Claude Code: a `general-purpose` agent with model `haiku` and effort `high`). The main agent reviews and tests the result before accepting it. However, if delegation overhead outweighs the actual work to be done, delegation may be skipped.
 
 ---
 

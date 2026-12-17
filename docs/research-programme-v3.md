@@ -1,6 +1,6 @@
 # Tentative v3 research programme
 
-**Status — options after the v2 pilot.** [V2](./architecture-v2.md) asks whether a model can assign a plausible reading to a new combination of known components and render it well. V3 would ask which regularities it learnt from visual experience, which depended on supplied structure, and whether people make similar judgements. Each comparison stands on its own. There is no fixed timetable, recruitment commitment or requirement to complete every package.
+**Status — options after the v2 pilot.** First results on constituents and the ranking of generated glyphs are in [the structural reader page](./structural-reader.md). [V2](./architecture-v2.md) asks whether a model can assign a plausible reading to a new combination of known components and render it well. V3 would ask which regularities it learnt from visual experience, which depended on supplied structure, and whether people make similar judgements. Each comparison stands on its own. There is no fixed timetable, recruitment commitment or requirement to complete every package.
 
 ## 1. Where to start
 

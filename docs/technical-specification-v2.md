@@ -26,6 +26,7 @@ syimduh-mjundzih/
 ├── sdmd/
 │   ├── types.py                    # Shared dataclasses, enums, and batch schemas
 │   ├── data_v2.py                  # Batch iterator joining the SDF cache and phonology tables
+│   ├── flow_data.py                # Unaugmented training glyphs, layouts and inversion holdouts
 │   ├── phonology/
 │   │   ├── mandarin/               # Underlying Mandarin parser + articulatory features
 │   │   ├── cantonese/              # Jyutping parser + articulatory features
@@ -44,7 +45,7 @@ syimduh-mjundzih/
 │   │   ├── pooled_reader.py        # Global pooling for the selected reader and pooled baseline
 │   │   ├── reader.py               # Shared ConvNeXt backbone, losses and spatial alternative
 │   │   ├── exemplar_reader.py      # Weighted training examples and classifier mixture
-│   │   ├── flow_unet.py            # 3-channel conditional SDFRectifiedFlowUNet + EMA
+│   │   ├── flow_unet.py            # 3-channel conditional SDFRectifiedFlowUNet and loss
 │   │   └── flow_sampler.py         # Euler/Heun ODE solver, CFG, inversion, slerp morphing
 │   ├── eval/
 │   │   ├── reading.py              # Reading metrics, calibration, risk-coverage curves
@@ -80,7 +81,7 @@ syimduh-mjundzih/
 │   ├── eval_role_swap.py           # Runs the role-swap test on a frozen reader
 │   ├── build_refiner_pairs.py      # Builds (naive paste SDF, true SDF) pairs (Regime A)
 │   ├── train_flow.py               # Trains SDFRectifiedFlowUNet (refiner, unconditional, conditional)
-│   ├── sample_flow.py              # Sampling, inversion check, and slerp morph GIF/SVG
+│   ├── sample_flow.py              # Sampling, inversion check and slerp morph SVG frames
 │   ├── hallucinate.py              # Curation galleries and gap coinage
 │   ├── build_review_batch.py       # Assembles blinded review batches and answer keys
 │   ├── train_ids_lm.py             # Trains the IDS tree language model (after the pilot)
@@ -115,14 +116,16 @@ All training is sized for a single consumer **RTX 3060** (Ampere `GA106`, `sm_86
 | SDF cache build (CPU-bound) | — | — | 29,868 glyphs | — | 5–20 min |
 | Pooled reading baseline | ~2.5M | 256 | 60 epochs | ~3.5 GB | 0.3–1 h |
 | Spatial reader comparison | ~5M | 256 | 60 epochs | ~5 GB | 0.5–1.5 h |
-| Layout refiner (Regime A pilot, from scratch) | ~12M | 64 | 30k steps | 3–5 GB | 2–4 h |
-| Unconditional generator pilot (Regime B) | ~12M | 64 | 20k steps | 3–5 GB | 1.5–3 h |
-| Unconditional generator full run | ~12M | 64 | 120k steps | 3–5 GB | 8–14 h (overnight) |
-| Conditional generator (phonology and radical) | ~12M | 64 | 120k steps | 3–5 GB | 8–14 h (overnight) |
+| Layout refiner (Regime A pilot, from scratch) | ~13M | 64 | 30k steps | 3–5 GB | 2–4 h |
+| Unconditional generator pilot (Regime B) | ~13M | 64 | 20k steps | 3–5 GB | 1.5–3 h |
+| Unconditional generator full run | ~13M | 64 | 120k steps | 3–5 GB | 8–14 h (overnight) |
+| Conditional generator (phonology and radical) | ~13M | 64 | 120k steps | 3–5 GB | 8–14 h (overnight) |
 | IDS tree LM (after the pilot) | ~3.5M | 256 | 30 epochs | < 1.5 GB | < 0.5 h |
 | Gallery sampling (256 candidates, 32 Heun steps, CFG) | — | 64 | — | < 2 GB | 1–5 min |
 
 **Reader budget.** The two 60-epoch runs above give the original matched comparison. The selected reader uses a separate 160-epoch pooled run with stronger augmentation followed by a training-only exemplar fit. On the reference GPU these steps took about 27 minutes and 13 seconds respectively, peaking at 3.44 GB and 0.85 GB reserved. The [run guide](./development-environment.md#reproducing-the-selected-mandarin-reader) gives the commands.
+
+**Generator profile.** On the reference RTX 3060, 50 conditional updates with G0, plain MSE, batch 64 and no compilation or gradient checkpointing processed 3,200 examples in 12.05 s (266 glyphs/s). Peak reserved memory was 3.20 GB. This includes initial batch preparation and excludes previews and checkpoint writes. Profile the refiner separately once real layouts are available.
 
 **Minimum pilot.** Reuse the cache and compatible checkpoints. Profile 50 steps per new training configuration and run one job at a time. The structured reader is disabled (§4.2). After validation selection and the reader freeze, use the matched controls for interventions, train one layout refiner (up to 30k steps) and evaluate up to 100 new pairs. Log examples seen, steps, throughput, peak reserved memory, GPU-hours and seed. A single seed supports an exploratory result only.
 
@@ -335,8 +338,10 @@ Each language $L$ has an inventory tensor `feat_table` of shape `(|\mathcal{S}_L
    - Save `best_val_in.pt` by highest primary Mandarin top-five on `val_in` and `latest.pt` by training progress. A Cantonese-only or Middle Chinese-only run ranks its own epochs by any-attested top-five on `val_in` and cannot enter Mandarin selection. Include configuration, inventories, supervision, active loss weights, seed, split hash and validation metrics. The validation comparison (§4.4) can enter both checkpoints under distinct names. Fit each memory to its own parent.
    - Budget on the RTX 3060 is about 0.5–1.5 h and 5 GB peak reserved VRAM (§1.3). Use the 50-step profile for each configuration.
 
+<a id="flow-generator"></a>
+
 ### 4.3 `128×128` SDF rectified flow-matching generator (`sdmd/model/flow_unet.py`)
-`SDFRectifiedFlowUNet` (~12M parameters, ~11 GFLOP per forward pass; sized for the RTX 3060 per §1.3) unifies **Regime B** (end-to-end unconditional and phonology-conditioned generation) and **Regime A** (IDS rough-paste typographic refinement):
+The original `SDFRectifiedFlowUNet` (`v2`) has 12,991,684 parameters with the frozen G0 inventories. The same architecture serves **Regime B** (end-to-end unconditional or phonology-conditioned generation) and **Regime A** (IDS rough-paste typographic refinement). Each mode trains its own weights. See the [run guide](./development-environment.md#7-training-and-sampling-the-flow-generator).
 1. **3-channel input interface**:
    - Input tensor shape: `(B, 3, 128, 128)` consisting of `[x_t, layout_sdf, layout_mask]`.
    - `layout_mask` is a per-pixel map: `+1` where a layout is given, `-1` where the model is free.
@@ -346,7 +351,8 @@ Each language $L$ has an inventory tensor `feat_table` of shape `(|\mathcal{S}_L
 2. **U-Net backbone**:
    - **Pixel-unshuffle stem**: `PixelUnshuffle(2)` maps `(B, 3, 128, 128) → (B, 12, 64, 64)`, followed by `Conv3x3(12 → 64)`. No convolution runs at full `128×128` resolution, cutting compute and activation memory roughly fourfold versus a full-resolution first level (`PixelUnshuffle` is a lossless rearrangement, so no input information is discarded; the first convolution then sees `2×2` blocks as channels).
    - Resolutions: `64 → 32 → 16 → 8` with channel widths `(64, 128, 256, 256)`; 2 ResBlocks per encoder level and 2 per decoder level with skip concatenation (`GroupNorm(32)` + `SiLU` + `Conv3x3` + AdaLN-Zero modulation); `2×` downsample/upsample with `3×3` conv.
-   - 2D multi-head self-attention + cross-attention to the conditioning token sequence at `16×16` and `8×8` (`4` heads, head dim `64`, `F.scaled_dot_product_attention`).
+   - At `16×16` and `8×8` the encoder saves its skip, attends over spatial positions and then attends to the conditioning tokens (4 heads of width 64, `F.scaled_dot_product_attention`). Each decoder level projects the concatenated features and skip back to the level width with a `1×1` convolution before its two residual blocks.
+   - The residual gates, attention output projections and stem weights on the two layout channels start at zero. For a fixed noisy field the initial output is identical across all conditions. The time embedding uses the Fourier basis at `1000 t` to span several periods over the unit interval.
    - **Pixel-shuffle head**: `Conv3x3(64 → 4)` + `PixelShuffle(2)` → velocity `(B, 1, 128, 128)`.
 3. **Conditioning & classifier-free guidance (CFG)**:
    - Conditioning tokens:
@@ -355,6 +361,7 @@ Each language $L$ has an inventory tensor `feat_table` of shape `(|\mathcal{S}_L
    - $e_{\text{phon}} \in \mathbb{R}^{256}$ comes from the generator's **own** `SyllableInventoryEmbedder` (§4.1): the same feature schema as the reader but separate parameters, never initialised from, shared with or trained through the reader. It embeds the primary Mandarin syllable (plus the Middle Chinese embedding when available), with whole-residual drop `p = 0.3`, and a learned null embedding $e_{\emptyset,\text{phon}}$ when dropped. Syllables in `heldout_syllables_mandarin.txt` (§2.4) are always replaced by the null condition during training.
    - $e_{\text{rad}}$ embeds the Unihan indexing radical (215 entries including a null index). It usually, but not always, coincides with the semantic component, so requested radicals are evaluated separately (§5.4).
    - Condition dropout during training: independently drop phonology (`p = 0.20`) and radical (`p = 0.20`), plus simultaneous drop of both (`p = 0.10`) so unconditional, phonology-only, radical-only, and joint generation are all calibrated.
+   - Average the available Middle Chinese embeddings for a character and add the mean to its Mandarin embedding. A missing or withheld primary Mandarin reading suppresses the entire phonological condition during training. At sampling time `--pinyin` uses features alone for every query, including held-out syllables and gaps (§5.4). The learned radical null has index 214.
 4. **Rectified flow objective**:
    - Sample $x_0 \sim \mathcal{N}(0, I)$, target SDF $x_1 = \phi \in [-1, +1]^{1 \times 128 \times 128}$.
    - Sample timestep $t = \sigma(u)$ with $u \sim \mathcal{N}(0, 1)$ (logit-normal schedule).
@@ -362,15 +369,26 @@ Each language $L$ has an inventory tensor `feat_table` of shape `(|\mathcal{S}_L
    - **Default loss**: plain mean squared error $\mathcal{L}_{\text{flow}} = \mathbb{E}_{t, x_0, x_1}\big[\operatorname{mean}_{y,x}\,(v_\theta(x_t, t, c)_{y,x} - v^*_{y,x})^2\big]$, whose minimiser is the conditional mean velocity that rectified flow requires.
    - **Weighted ablation only** (`--loss boundary_weighted`): $w(y, x) = 1 + 2\,\mathbb{I}(|x_1(y, x)| < 0.95)$, normalised per sample. Because the weights depend on the unknown target, the per-pixel minimiser becomes $\mathbb{E}[a_i u_i \mid x_t, t, c] / \mathbb{E}[a_i \mid x_t, t, c]$ (with $a_i = w_i / \sum_j w_j$, $u = x_1 - x_0$) rather than the conditional mean, which biases the ODE. The band also covers everything within 7.6 px of an outline, nearly all ink in dense glyphs. Compare against the default on the same budget before adopting it.
 5. **Optimisation & sampling (`tools/train_flow.py`, `sdmd/model/flow_sampler.py`)**:
-   - The refiner uses only annotated `train` pairs (§6.5). The separate unconditional and conditional generators may use the wider single-font population excluding `pilot_heldout`. Record exact training populations per model. Reader test glyphs seen by such a generator cannot serve as unseen examples for that generator. No generator output or parameter may train the evaluated reader.
+   - The refiner uses only annotated `train` pairs (§6.5). Both end-to-end modes use all 18,063 G0 `train` glyphs, including incompletely labelled rows. All modes use the original unaugmented SDF targets. The checkpoint records the ordered population and input hashes. No generator output or parameter may train the evaluated reader.
    - `AdamW(lr=2e-4, betas=(0.9, 0.99), weight_decay=1e-2, fused=True)`, batch size `64`, `bfloat16` autocast, `channels_last`, linear warmup `2,000` steps then constant LR, EMA decay `0.9995`. Training length is specified in optimiser steps rather than epochs:
-     - **Pilot**: `20,000` steps (~43 epochs), est. 1.5–3 h, to verify crisp samples and stable loss before committing to an overnight run.
-     - **Full run**: `120,000` steps (~257 epochs over 29,868 glyphs), est. 8–14 h overnight, 3–5 GB peak VRAM, resumable from `latest.pt` at any point.
+     - **Layout pilot** up to `30,000` steps after preparing the annotated pairs and the role diagnostic.
+     - **Optional unconditional pilot** of `20,000` steps (about 71 passes over the training glyphs with batch 64).
+     - **Optional full run** of `120,000` steps (about 425 passes), resumable from `latest.pt`. The target counts all optimiser steps, including any already completed.
    - If `--profile-steps` reports peak reserved VRAM above 10 GB, enable `--grad-checkpoint` on the `64×64` level or use `--batch-size 32 --grad-accum 2`.
    - **Sampling**: `32`-step Heun (2nd-order Runge–Kutta) ODE integration from $t = 0 \to 1$ with CFG scale $\gamma \in [1.0, 4.0]$:
      $$v_{\text{cfg}}(x_t, t, c) = v_\theta(x_t, t, \emptyset) + \gamma\,\big(v_\theta(x_t, t, c) - v_\theta(x_t, t, \emptyset)\big)$$
    - **Morphing**: Given two noise seeds $x_0^{(A)}, x_0^{(B)}$ (or ODE-inverted latents of real characters `A` and `B` obtained by integrating $t = 1 \to 0$ with $c = \emptyset$), interpolate via spherical linear interpolation $\operatorname{slerp}(x_0^{(A)}, x_0^{(B)}, \lambda)$ for $\lambda \in [0, 1]$, decode through the forward ODE, and render either vectorised SVG frames or animated GIF/WebM.
-   - **Inversion check** (before interpreting any morph of real characters): invert 64 held-out real glyphs, regenerate them from the inverted latents, and report SDF MSE, mask IoU and enclosed-space mismatches against the originals.
+   - **Inversion check** before interpreting any morph of real characters. Draw 64 glyphs without repeating a variant cluster from `val_in`, `val_ood` and `val_untagged`, excluding clusters in the checkpoint's training population. Integrate backwards and then forwards unconditionally. Report SDF MSE, ink IoU at the zero contour and changes in enclosed-space count on the 128² grid. This measures numerical reconstruction, independently of sample quality.
+
+#### Script and stroke conditioning
+
+For the Regime B experiments, `unconditional` means generation without a layout, pronunciation or radical prompt. Both `v2_1` and `v2_2` use widths 96, 160, 256 and 256, two convolutions per residual block and symmetric attention with a feed-forward residual in each direction. The v2.1 script-conditioned model has 19,506,884 parameters. It attends at 16² and 8². Version 2.2 adds two 32² attention blocks of 206,560 parameters each and a 33×256 stroke table for a total of 19,928,452 parameters with both conditions enabled.
+
+At each of the six v2.2 attention sites, add row-major 2D sinusoidal positions to normalised tokens before projecting the queries and keys. Project values from the normalised tokens alone. Use five heads of dimension 32 at 32² and four of dimension 64 at 16² and 8². The attention and feed-forward output projections start at zero. With activation checkpointing, recompute the 64² and 32² levels and the two 32² attention blocks during backward.
+
+The script token is Traditional-valid, Simplified-only or null. The stroke token maps counts 1–31 to indices 0–30, all counts ≥32 to index 31, and missing or invalid counts to index 32. Keep every training glyph. Store the training histogram including null and the non-null Traditional histogram with the checkpoint. Add each enabled embedding to the global conditioning vector and, for models with cross-attention, append it to the context. When both are enabled, drop both with probability 0.10 and independently drop script with probability 0.10 and strokes with probability 0.15. Single-condition dropout is 0.15 for script or 0.20 for strokes. Guidance uses the joint null as its baseline.
+
+The 40k experiment uses the same unweighted loss as the baseline. Sample 25% of times uniformly from [0.75, 1] and the remainder from the logit-normal distribution. After the 2,000-step warmup, anneal the learning rate to 0.00001 by cosine decay. Warm up the moving average with decay capped at 0.9995. Draw stroke targets on a private CPU random stream seeded by `(seed ^ 0x5354524B) & 0xFFFFFFFF`. The separate Gaussian stream retains the original seed. Compare the recorded noise hashes on the same host and PyTorch build.
 
 ### 4.4 Reading evaluation and baselines (`sdmd/eval/`, `tools/eval_baselines.py`, `tools/eval_reader.py`)
 - **Metrics**, per split and variety: primary-reading top-1 and top-5; any-attested top-1 and top-5; set recall@5 (fraction of a character's attested readings in its top 5); initial, rime and tone top-1; indexing-radical and semantic-component accuracy; expected calibration error; and risk–coverage curves (accuracy against the fraction retained when thresholding on top-5 mass or rime entropy).
@@ -470,6 +488,14 @@ Score the visible output of each stage by re-rendering its SVG (§3.3 then §3.1
 - Ink fraction and connected-component count must lie within the 0.5th–99.5th percentile range of real glyphs recorded by the round-trip report (§3.4); fixed hand-set bounds would reject real characters (a real `一` has 5.6% ink at `128²`).
 - Micro-specks (components under 4 px² at `128²`) are pruned before vectorisation; candidates with more than 2 specks are rejected.
 
+#### Contour diagnostics
+
+Count horizontal and vertical transitions between ink and background in the 128² re-rendering. Group by perimeter, with low complexity up to 1,050 edges, medium up to 1,350 and long tail above 1,350. Record the requested stroke count separately. Compute central differences at interior pixels in the normalised SDF. For the raw field, measure the mean gradient magnitude and the fraction below 0.035 where the absolute field is below 0.20. For the re-rendered field the corresponding limits are 0.045 and 0.25. Calibrate both fractions against the 99th percentiles of cached real glyphs within each band. A sample passes this diagnostic when both fractions are within their limits. Report missing measurements as unmeasured. Neither perimeter nor coherence excludes a sample from the galleries.
+
+The requested stroke bands (1–11, 12–16 and 17+) and observed perimeter bands have separate denominators. Compare the mean perimeter within each requested band to check whether the model responds to the prompt. A gradient check can miss a sharply drawn tangle of strokes. Inspect matched glyphs when judging legibility.
+
+The optional orientation search compares two scales of local unsigned gradient histograms and pooled ink density with weights 0.45, 0.25 and 0.30. It takes the highest cosine across shifts of −3, 0 or 3 pixels on each axis. It supplies a second visual neighbour for inspection. The robust IoU in §5.1 still determines visual novelty.
+
 ### 5.3 Readability and galleries
 - From the frozen reader: normalised rime entropy $\tilde{H}_{\text{rime}} = H(P(\text{rime} \mid \hat{\phi})) / \log |\mathcal{R}|$ with $P(\text{rime} = r \mid \hat{\phi}) = \sum_{s : \text{rime}(s)=r} P(s \mid \hat{\phi})$, and top-5 syllable mass.
 - Choose the point with the highest coverage on the selected reader’s recorded Mandarin `val_in` top-five mass curve that meets the prespecified any-attested top-five accuracy. The stored curve has at most 101 points and keeps tied scores together. Recover integer counts from the stored proportions before comparing accuracy with the target. Retain glyphs whose top-five probability mass is at least the recorded cutoff. If the target is unattainable, record a disabled filter and null cutoff. Rime entropy remains diagnostic.
@@ -517,7 +543,10 @@ Make Me a Hanzi `etymology` (type `pictophonetic`, `semantic`, `phonetic`) is ma
 - Child boxes per `(operator, child index)` are the medians, over training decompositions, of each component's stroke bounding box (from Make Me a Hanzi graphics and matches, mapped to the em box). These boxes inherit the typeface mismatch described in §4.2, so check them against Source Han Sans before WP-7. Defaults where data are sparse: `⿰` left `[0.0, 0.42] × [0.0, 1.0]`, right `[0.40, 1.0] × [0.0, 1.0]`; `⿱` top `[0.0, 1.0] × [0.0, 0.45]`, bottom `[0.0, 1.0] × [0.43, 1.0]`.
 - Render each component's binary mask on the `512²` canvas, crop it to its ink bounding box, resample it into the child box (area resampling), take the union of the masks, and compute the SDF of the composite once with §3.1 steps 4–5. SDF values are never warped or scaled directly: clamped background values would drift away from −1.
 
+<a id="refiner-pairs"></a>
+
 ### 6.5 Refiner and evaluation (`tools/build_refiner_pairs.py`, `tools/train_flow.py --mode layout_refiner`)
+- **Pair files** use NumPy `.npz` archives without pickled objects. Each file contains the character table's `split_sha256` (scalar Unicode string), unique non-empty `pair_ids` (Unicode vector of length `N`) and floating `layout_sdf` of shape `(N,1,128,128)` in `[-1,1]`. Training also requires an integer `codepoints` vector in the same order. The loader checks the split and the agreement of both roles with a renderable left–right decomposition (§6.2). It reads the true targets directly from the aligned glyph cache. Inference keeps the file order and works without target codepoints. The compositor and pair builder are still pending.
 - Train on annotated `train` pairs only, using layout dropout of 15%. Use validation examples for development. Freeze the refiner, sampling settings, test triples and analysis before scoring `pilot_heldout`.
 - **Existing compounds.** Compare paste and refinement against the true glyph on exactly the same cases. Primary analysis uses the both-familiar stratum. Give each variant cluster equal weight. Report paired changes in mask IoU and mean boundary displacement with 95% intervals resampling clusters. Report all other familiarity strata and exact topology differences as diagnostics (§3.4). Report failures in the denominator, assigning zero IoU for an unrenderable output.
 - **New combinations.** Keep the same pair IDs across stages. Compare the paste and refinement by the automatic report (§5.6). Record matched role swaps separately (§4.4). For an invention there is no ground-truth glyph or unique reading.

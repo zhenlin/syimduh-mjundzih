@@ -241,6 +241,152 @@ Use `--extra-set-reader pooled-scale --extra-set-reader pooled-scale120 --extra-
 
 The full run writes `family_probe.json` and per-query `predictions.json`. Use `val_ood` to assess spontaneous grouping of unseen families. Use `val_in` to measure how easily a labelled reference set or a fitted classifier can recover a familiar family. The component comparison under `contrast` is observational. Only its `labelled/sound` and `labelled/sound+ink` controls receive the actual readings as input. See [the family diagnostic](./technical-specification-v2.md#phonetic-family-diagnostic) for the scoring rules.
 
-## 7. Maintenance
+## 7. Training and sampling the flow generator
+
+The [flow generator](./technical-specification-v2.md#flow-generator) uses the existing TC Regular cache, character table, Mandarin holdout list and Mandarin and Middle Chinese inventories. Use the G0 split manifest for training. The generator has its own parameters and does not load a reader checkpoint.
+
+### Profiling and checkpoints
+
+Profile each configuration on the GPU host before committing to a run. Replace the bracketed run names with the corresponding host directories. This example exercises both phonology embeddings.
+
+```bash
+uv run python -m tools.remote run profile-flow -- python -m tools.train_flow \
+  --mode conditional --device cuda --batch-size 64 --profile-steps 50 \
+  --split-manifest 'runs/<g0-freeze>/g0_manifest.json'
+```
+
+The profile performs 50 optimiser updates, writes `profile.json` and stops without saving weights. Check throughput and peak reserved memory. If necessary, try `--grad-checkpoint` on the 64² levels or `--batch-size 32 --grad-accum 2` and profile again. Compilation is optional with `--compile`. The default objective is plain MSE. Use `--loss boundary_weighted` only for the separate ablation.
+
+| Training mode | Additional input | Intended use |
+| :--- | :--- | :--- |
+| `layout_refiner` | `--pairs data/processed/refiner_train.npz` | Learn optical corrections on annotated training compounds once the compositor is ready |
+| `unconditional` | None | Generate from noise alone |
+| `conditional` | None | Learn from the training table's pronunciation and radical labels |
+
+For a training run, replace `--profile-steps 50` with `--steps N` and use a fresh run name. Keep the stage limits in [§4.3 of the specification](./technical-specification-v2.md#flow-generator). The refiner must first have [layout pairs](./technical-specification-v2.md#refiner-pairs) and its own profile.
+
+The trainer replaces `latest.pt` every 2,000 updates and at the final step. It contains the online and exponential moving average weights, optimiser, batch position, random states, inventories and training population. To retain earlier weights as well, use `--keep-every N`. For example, `--sample-every 4000 --keep-every 4000` saves a numbered checkpoint for each preview. A saved preview by itself contains only the generated fields and renderings. A completed run also writes `population.json` and `training_summary.json`.
+
+To resume, repeat the training arguments with `--resume 'runs/<training>/latest.pt'` and set `--steps` to the desired total. The trainer verifies the configuration and input hashes. The intervals `--save-every`, `--keep-every` and `--sample-every` can change. Set `--sample-every 0` to disable previews.
+
+Previews reuse the same Gaussian noise at every checkpoint, including after a restart. Each column follows one draw. The private CPU generator uses the training seed and leaves the training random stream untouched. Check `samples-*/preview.json` for the seed, noise SHA-256, draw count and sampler settings. Script-conditioned runs use the Traditional tag. To replay an unconditional preview without stroke targets, use the sampler below with the recorded `--seed`, setting `--count` and `--batch-size` to the recorded count. Use the same host and check the noise hash, as CPU random draws can differ between platforms. Earlier runs without `preview.json` used a different seed at each preview, computed as `training_seed + step * 104729`.
+
+### Sampling and inversion
+
+The sampler loads the moving average weights. Run the following command with an unconditional checkpoint to draw 16 glyphs with the default 32-step Heun solver.
+
+```bash
+uv run python -m tools.remote run draw-flow -- python -m tools.sample_flow \
+  --checkpoint 'runs/<training>/latest.pt' --device cuda --unconditional --count 16
+```
+
+Replace `--unconditional --count 16` as appropriate. Each invocation gets a separate run directory.
+
+| Arguments | Result |
+| :--- | :--- |
+| `--refine data/processed/layouts.npz --cfg-scale 2` | One draw for every layout in file order, using a refiner checkpoint |
+| `--pinyin duang1 --radical 167 --cfg-scale 2.5 --count 8` | Eight draws from a conditional checkpoint. Supply either or both conditions. The CLI uses Kangxi numbers 1–214 and converts them to zero-based indices |
+| `--invert-check 64` | SDF and mask reconstruction errors on 64 distinct unseen validation clusters |
+| `--morph 男 女 --frames 9` | Nine SVG frames between inverted real glyphs. Check inversion on the same checkpoint and solver before interpreting them |
+| `--morph-seeds 17 29 --frames 9` | Nine frames between seeded Gaussian latents |
+
+Use `--method euler` for a first-order solver. The sample command records the checkpoint hash, seed, solver, conditions and pair IDs where applicable in `sampling.json`. It writes raw fields to `samples_sdf.pt`, a contact sheet to `samples.png` and an SVG per draw. A normal remote pull retrieves the report and previews. Include `--checkpoints` when the raw tensors or weights are needed locally.
+
+### Stroke-conditioned generation
+
+The v2.2 Regime B experiment uses all G0 training glyphs with equal weight. Profile the full configuration first.
+
+```bash
+uv run python -m tools.remote run profile-v22 -- python -m tools.train_flow \
+  --arch v2_2 --mode unconditional --script-mode condition --stroke-mode condition \
+  --steps 40000 --lr-schedule cosine --lr-steps 40000 --lr 2e-4 --min-lr 1e-5 \
+  --t-late-frac 0.25 --t-late-min 0.75 --ema-warmup --loss mse --seed 20261212 \
+  --batch-size 64 --device cuda --save-every 2000 --keep-every 4000 \
+  --split-manifest runs/20261212-180038-g0-freeze/g0_manifest.json \
+  --profile-steps 50 --sample-every 0
+```
+
+Above 8.8 GB peak reserved, repeat the profile with `--grad-checkpoint`. Keep the 10 GB limit. For training, use a fresh run name and replace the last line with `--sample-every 4000`. Each preview fixes both noise and the eight stroke targets 6, 9, 11, 13, 15, 18, 21 and 25. To reproduce it with the Python sampler, pass the recorded `strokes` minus one as the per-draw `stroke_bucket` tensor with the recorded script and noise.
+
+For independent draws, use `tools.sample_flow --script traditional --strokes empirical` with the checkpoint and sampling options above. The stroke generator has a separate seed so changing the targets leaves the noise unchanged. The sampler records the resolved selector, per-draw targets and noise hash in `sampling.json`. When script conditioning is enabled, `--script auto` selects Traditional and `--script none` omits the script cue.
+
+| `--strokes` | Target selection |
+| :--- | :--- |
+| `auto` | Empirical for a stroke-conditioned model, otherwise no target |
+| `none` | Omit the stroke cue and keep the chosen script |
+| `empirical` | Draw from the checkpoint's non-null training histogram for the selected script, or all scripts when the script cue is disabled |
+| `N` | Use a single count from 1 to 32, with 32 covering all counts of 32 or more |
+| `17:26` | Restrict the empirical distribution to the inclusive range |
+| `uniform:17:26` | Give every count in the range equal weight |
+
+Older checkpoints accept only `auto` and `none`. For a single saved draw set, run `tools.eval_flow_samples --samples-dir 'runs/<samples>' --novelty-threshold 0.861825704574585 --orientation-match` on the GPU host. Keep the raw fields for the [contour diagnostics](./technical-specification-v2.md#contour-diagnostics).
+
+To run the complete comparison after training, use the retained 24k and 40k checkpoints.
+
+```bash
+uv run python -m tools.remote run study-v22 -- python -m tools.flow_study \
+  --training-run 'runs/<training>' --device cuda
+```
+
+The study checks matched latents across the 64-draw comparisons and across three 24-draw ranges. It replays the earlier sampler's CPU noise stream on the same host. The original v2.0 and v2.1 sample logs record the seed and batch size but lack a full noise hash. The study scores every draw and builds a separate 256-draw gallery with seed 20261213.
+
+Pull the study run for `study/study_summary.json`, `study/comparison.html`, the per-set reports and the self-contained HTML galleries and PNG sheets under `study/galleries/`. The comparison includes the original v2.1 40k sample directory when available. Use `--baseline` to supply its location. The reports separate requested counts (`by_target_strokes`) from the perimeter of the generated glyph (`by_complexity_band`). The reader scores and visual neighbours are tentative annotations.
+
+## 8. Structural reader and sample ranking
+
+The [structural reader](./structural-reader.md) reads the G0 training glyphs with CHISE IDS labels from `data/external/chise_ids.tsv`. Build and audit the label set first. Replace the bracketed run names with the corresponding host directories.
+
+```bash
+uv run --locked python -m tools.remote run sr-data -- python -m tools.build_structural_data \
+  --split-manifest runs/20261212-180038-g0-freeze/g0_manifest.json \
+  --ids data/external/chise_ids.tsv --seed 20261212
+DATA='runs/<sr-data>/manifest.json'
+```
+
+Check `audit.json` against the counts in [the structural reader page](./structural-reader.md#2-the-structural-reader). Before the full budget, overfit 32 composites with `--overfit 32 --max-steps 400` and profile each arm with `--profile-steps 50`. Each arm then runs as one job.
+
+```bash
+uv run --locked python -m tools.remote run sr-a --no-push -- python -m tools.train_structural \
+  --data "$DATA" --init dino --objective full --seed 20261212 \
+  --device cuda --epochs 24 --batch-size 64 --microbatch 64
+```
+
+Use `--init random` and `--objective mixed` for the other arms. `--init dino` loads the cached `vit_small_patch14_dinov2.lvd142m` weights through `timm`. Each run writes `latest.pt` per epoch, `best.pt` by the selection score, `metrics.jsonl` and `training_summary.json`. To restart, pass `--resume 'runs/<arm>/latest.pt'` to a fresh job with the same settings. Compare the four arms with:
+
+```bash
+uv run --locked python -m tools.remote run sr-compare --no-push -- python -m tools.compare_structural \
+  --data "$DATA" --arms 'runs/<sr-a>' 'runs/<sr-b>' 'runs/<sr-c>' 'runs/<sr-d>' \
+  --device cuda --seed 20261212
+```
+
+The comparison writes `comparison.json`, `report.html` and `selection.json`, which records the gate outcome and the selected checkpoint's hash.
+
+### Ranking a sample pool
+
+`tools.audit_structural_samples` refuses to run unless the gate passed and the data manifest and checkpoint hashes match. For the archived 256-draw v2.2 gallery it checks the recorded hashes itself.
+
+```bash
+COMPARE='runs/<sr-compare>'
+uv run --locked python -m tools.remote run sr-samples --no-push -- python -m tools.audit_structural_samples \
+  --data "$DATA" --selection "$COMPARE/selection.json" --device cuda --seed 20261212 \
+  --samples runs/20261215-010414-hallucination-v22-40k/study/40k-empirical-256
+```
+
+For a fresh pool, draw with `tools.sample_flow --script traditional --strokes empirical` and a new `--seed`, run `tools.eval_flow_samples` on it for the archived novelty fields, and pass the pool's digests with `--sampling-sha256` and `--raw-sha256`. The 4,096-draw pool used seed 20261217 and the step-40,000 v2.2 checkpoint. A new pool gets its own blind shuffle and review ID.
+
+Each run writes:
+
+| File | Contents |
+| :--- | :--- |
+| `prompts.json` | The eight prompts, frozen from training support before scoring |
+| `scores.jsonl` | Scores on the re-rendered SVG and raw field, predictions and archived novelty fields for every draw |
+| `review_form.html` | Blind form: shuffled glyphs from their SVG outlines, three questions each, answers saved in the browser and exported as JSON |
+| `blind.html`, `all.html` | Blind sheet without questions and an unfiltered contact sheet |
+| `key.html`, `key.json` | Unblinding key from prompt and slot to list, rank and draw. Open only after export |
+| `stress.json`, `audit_summary.json` | Erasure and tile-permutation stress tests on real glyphs, and a summary with human outcomes marked unmeasured |
+
+Open `review_form.html` in an ordinary browser, which keeps answers between visits, and press **Export** when finished. Match the exported answers to `key.json` by `prompt_sha256` and, for fresh pools, `review_id` before tallying.
+
+## 9. Maintenance
 
 - The NVIDIA driver on the GPU host is a system package. A distribution upgrade can remove or break it: if `tools/remote.py status` reports `nvidia-smi unavailable`, reinstall the driver, reboot, and check with `uv run python -m tools.remote exec -- python -c "import torch; print(torch.cuda.get_device_name())"`.
